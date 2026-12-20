@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import java.io.File
 import java.nio.file.Files
@@ -38,6 +39,12 @@ class ThermalPowerMonitor(
     private var latestAndroidStatus: Int = BatteryManager.BATTERY_STATUS_UNKNOWN
 
     @Volatile
+    private var hasBatteryBaseline: Boolean = false
+
+    @Volatile
+    private var lastAccPollMs: Long = 0L
+
+    @Volatile
     private var lowPowerMode: Boolean = false
 
     @Volatile
@@ -66,13 +73,25 @@ class ThermalPowerMonitor(
             val plugged = intent.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
 
+            val prevPct = latestBatteryPct
+            val prevPlugged = latestPlugged
+            val prevStatus = latestAndroidStatus
+            val hadBaseline = hasBatteryBaseline
+
             latestTempC = tempC
             latestBatteryPct = pct
             latestPlugged = plugged
             latestAndroidStatus = status
+            hasBatteryBaseline = true
             lastLevel = evaluateThermalLevel(tempC, lastLevel)
 
             emitState()
+
+            // Trigger an event-driven ACC refresh only on meaningful battery state changes (throttled >=10s)
+            // so Magisk superuser toasts/notifications are not spammed.
+            if (hadBaseline && (pct != prevPct || plugged != prevPlugged || status != prevStatus)) {
+                triggerAccPollIfDue()
+            }
         }
     }
 
@@ -132,11 +151,32 @@ class ThermalPowerMonitor(
         }.also { accExecutor = it }
 
         accPollFuture = exec.scheduleWithFixedDelay(
-            { pollAccStatusOnce() },
+            {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (lastAccPollMs == 0L || (nowMs - lastAccPollMs) >= ACC_EVENT_THROTTLE_MS) {
+                    pollAccStatusOnce()
+                }
+            },
             0L,
-            ACC_POLL_INTERVAL_SEC,
+            ACC_FALLBACK_POLL_INTERVAL_SEC,
             TimeUnit.SECONDS
         )
+    }
+
+    private fun triggerAccPollIfDue() {
+        if (!accProbe.first || lowPowerMode || suDenied) return
+        val nowMs = SystemClock.elapsedRealtime()
+        if (lastAccPollMs > 0L && (nowMs - lastAccPollMs) < ACC_EVENT_THROTTLE_MS) return
+        val exec = accExecutor ?: return
+        try {
+            exec.execute {
+                val innerNow = SystemClock.elapsedRealtime()
+                if (lastAccPollMs == 0L || (innerNow - lastAccPollMs) >= ACC_EVENT_THROTTLE_MS) {
+                    pollAccStatusOnce()
+                }
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun cancelAccPolling() {
@@ -149,6 +189,7 @@ class ThermalPowerMonitor(
 
     private fun pollAccStatusOnce() {
         if (!accProbe.first || lowPowerMode || suDenied) return
+        lastAccPollMs = SystemClock.elapsedRealtime()
         var process: Process? = null
         try {
             val cmd = "grep -E '^(capacity|resume_capacity|pause_capacity)=' /data/adb/vr25/acc-data/config.txt 2>/dev/null; /sbin/acc -i 2>/dev/null | grep -E '^[[:space:]]*STATUS=' | head -n 1"
@@ -287,7 +328,8 @@ class ThermalPowerMonitor(
 
     companion object {
         private const val TAG = "CasperHUD"
-        private const val ACC_POLL_INTERVAL_SEC = 15L
+        private const val ACC_FALLBACK_POLL_INTERVAL_SEC = 300L
+        private const val ACC_EVENT_THROTTLE_MS = 10_000L
         private const val SU_TIMEOUT_MS = 2500L
         private const val VBUS_PATH = "/sys/class/sec/switch/vbus_value"
 
