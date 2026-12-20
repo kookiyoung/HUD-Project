@@ -1,0 +1,21 @@
+# Gradle / Android build outputs
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+*.apk
+*.ap_
+*.dex
+
+# Device-specific logs and snapshots (do not publish serial/package list)
+scripts/disabled_packages.log
+docs/S9_DEVICE_REPORT.md
+docs/S9_PACKAGES_SNAPSHOT.txt
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
