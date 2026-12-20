@@ -3,6 +3,7 @@ package com.casper.s9hud
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.PowerManager
 import android.util.Log
 
 class PowerConnectionReceiver : BroadcastReceiver() {
@@ -11,11 +12,13 @@ class PowerConnectionReceiver : BroadcastReceiver() {
         Log.i(TAG, "Power/Boot event: $action")
         when (action) {
             Intent.ACTION_POWER_CONNECTED, Intent.ACTION_BOOT_COMPLETED -> {
+                acquireBriefWakeLock(context)
                 val launch = Intent(context, MainActivity::class.java).apply {
                     addFlags(
                         Intent.FLAG_ACTIVITY_NEW_TASK or
                             Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                            Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                     )
                     putExtra(EXTRA_POWER_EVENT, EVENT_CONNECTED)
                 }
@@ -28,8 +31,30 @@ class PowerConnectionReceiver : BroadcastReceiver() {
             }
 
             Intent.ACTION_POWER_DISCONNECTED -> {
+                // ACC batt_slate_mode=1 drops usb/online to 0 while car 5V VBUS stays ON.
+                if (ThermalPowerMonitor.isExternalVbusPresent() == true) {
+                    Log.i(TAG, "Ignoring ACTION_POWER_DISCONNECTED: external 5V VBUS still present (ACC idle)")
+                    return
+                }
                 notifyRunningActivity(context, EVENT_DISCONNECTED)
             }
+        }
+    }
+
+    private fun acquireBriefWakeLock(context: Context) {
+        try {
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            @Suppress("DEPRECATION")
+            val wl = pm.newWakeLock(
+                PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                    PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                    PowerManager.ON_AFTER_RELEASE,
+                "CasperHUD:PowerWake"
+            )
+            wl.setReferenceCounted(false)
+            wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock acquire failed: ${e.message}")
         }
     }
 
@@ -43,6 +68,7 @@ class PowerConnectionReceiver : BroadcastReceiver() {
 
     companion object {
         private const val TAG = "CasperHUD"
+        private const val WAKE_LOCK_TIMEOUT_MS = 5000L
         const val ACTION_POWER_STATE = "com.casper.s9hud.ACTION_POWER_STATE"
         const val EXTRA_POWER_EVENT = "power_event"
         const val EVENT_CONNECTED = "CONNECTED"

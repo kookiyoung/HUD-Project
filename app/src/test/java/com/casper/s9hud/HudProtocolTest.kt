@@ -152,4 +152,88 @@ class HudProtocolTest {
         assertEquals("좌회전 방면", TbtDirection.LEFT.koreanLabel())
         assertEquals("직진 방면", TbtDirection.STRAIGHT.koreanLabel())
     }
+
+    @Test
+    fun ambientLight_luxToBrightnessMapping() {
+        assertEquals(0.30f, AmbientLightController.luxToBrightness(0f), 0.0001f)
+        assertEquals(0.30f, AmbientLightController.luxToBrightness(5f), 0.0001f)
+        assertEquals(0.30f, AmbientLightController.luxToBrightness(-10f), 0.0001f)
+        assertEquals(0.30f, AmbientLightController.luxToBrightness(Float.NaN), 0.0001f)
+        assertEquals(1.00f, AmbientLightController.luxToBrightness(6000f), 0.0001f)
+        assertEquals(1.00f, AmbientLightController.luxToBrightness(50000f), 0.0001f)
+
+        val samples = listOf(5f, 15f, 50f, 160f, 500f, 1500f, 6000f)
+            .map { AmbientLightController.luxToBrightness(it) }
+        for (i in 0 until samples.size - 1) {
+            assertTrue("Expected ${samples[i]} < ${samples[i + 1]}", samples[i] < samples[i + 1])
+        }
+
+        val indoor = AmbientLightController.luxToBrightness(160f)
+        assertTrue("Expected indoor 160 lux in 0.55..0.70, got $indoor", indoor in 0.55f..0.70f)
+    }
+
+    @Test
+    fun ambientLight_asymmetricSmoothing() {
+        val upNext = AmbientLightController.stepSmoothBrightness(0.30f, 1.00f, 0.5f)
+        val downNext = AmbientLightController.stepSmoothBrightness(1.00f, 0.30f, 0.5f)
+        val upDelta = upNext - 0.30f
+        val downDelta = 1.00f - downNext
+        assertTrue("Expected brightening delta ($upDelta) > dimming delta ($downDelta)", upDelta > downDelta)
+
+        var b = 0.30f
+        repeat(40) {
+            b = AmbientLightController.stepSmoothBrightness(b, 1.00f, 0.2f)
+        }
+        assertEquals(1.00f, b, 0.0001f)
+
+        repeat(100) {
+            b = AmbientLightController.stepSmoothBrightness(b, 0.30f, 0.2f)
+        }
+        assertEquals(0.30f, b, 0.0001f)
+    }
+
+    @Test
+    fun thermalMonitor_parseAccCapacityAndStatus() {
+        val tupleConfig = """
+            capacity=(10 50 45 55 false false)
+            temperature=(38 42 37 55)
+        """.trimIndent()
+        assertEquals(45 to 55, ThermalPowerMonitor.parseAccCapacityRange(tupleConfig))
+
+        val kvConfig = """
+            resume_capacity=45
+            pause_capacity=60
+        """.trimIndent()
+        assertEquals(45 to 60, ThermalPowerMonitor.parseAccCapacityRange(kvConfig))
+        assertNull(ThermalPowerMonitor.parseAccCapacityRange("idleThreshold=40"))
+
+        assertEquals("IDLE", ThermalPowerMonitor.parseAccChargeStatus("  STATUS=Idle\n"))
+        assertEquals("IDLE", ThermalPowerMonitor.parseAccChargeStatus("STATUS=Not charging"))
+        assertEquals("CHG", ThermalPowerMonitor.parseAccChargeStatus("STATUS=Charging"))
+        assertEquals("DISCHG", ThermalPowerMonitor.parseAccChargeStatus("STATUS=Discharging"))
+        assertEquals("FULL", ThermalPowerMonitor.parseAccChargeStatus("STATUS=Full"))
+        assertNull(ThermalPowerMonitor.parseAccChargeStatus("CAPACITY=55"))
+
+        assertEquals(
+            "ACC 45-55% (IDLE)",
+            ThermalPowerMonitor.formatAccSummary(true, 45, 55, "IDLE", "CHG")
+        )
+        assertEquals(
+            "ACC 감지됨 (CHG)",
+            ThermalPowerMonitor.formatAccSummary(true, null, null, null, "CHG")
+        )
+        assertEquals(
+            "비루팅 (ACC 대기)",
+            ThermalPowerMonitor.formatAccSummary(false, null, null, null, "CHG")
+        )
+    }
+
+    @Test
+    fun thermalMonitor_unprotectedHighChargeWarning() {
+        assertTrue(ThermalPowerMonitor.shouldWarnUnprotectedCharge(false, 80, true))
+        assertTrue(ThermalPowerMonitor.shouldWarnUnprotectedCharge(false, 100, true))
+        assertFalse(ThermalPowerMonitor.shouldWarnUnprotectedCharge(false, 79, true))
+        assertFalse(ThermalPowerMonitor.shouldWarnUnprotectedCharge(false, 95, false))
+        assertFalse(ThermalPowerMonitor.shouldWarnUnprotectedCharge(true, 95, true))
+    }
 }

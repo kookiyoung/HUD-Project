@@ -215,7 +215,11 @@ data class ThermalPowerState(
     val isPlugged: Boolean,
     val thermalLevel: ThermalLevel,
     val accDetected: Boolean,
-    val accStatusSummary: String
+    val accStatusSummary: String,
+    val accResumeCap: Int? = null,
+    val accPauseCap: Int? = null,
+    val accChargeState: String? = null,
+    val chargeLimitWarning: Boolean = false
 )
 
 data class TelemetryStats(

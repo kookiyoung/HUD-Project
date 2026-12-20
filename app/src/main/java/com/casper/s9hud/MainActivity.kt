@@ -1,6 +1,7 @@
 package com.casper.s9hud
 
 import android.app.Activity
+import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -40,6 +42,7 @@ class MainActivity : Activity() {
     private var udpReceiver: TelemetryUdpReceiver? = null
     private var mediaServer: MediaTcpServer? = null
     private var thermalMonitor: ThermalPowerMonitor? = null
+    private var ambientLightController: AmbientLightController? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastStats: TelemetryStats? = null
@@ -137,6 +140,9 @@ class MainActivity : Activity() {
 
         startServices()
         registerPowerEvents()
+        if (intent?.getStringExtra(PowerConnectionReceiver.EXTRA_POWER_EVENT) == PowerConnectionReceiver.EVENT_CONNECTED) {
+            handlePowerConnected()
+        }
         mainHandler.postDelayed(statusRefreshRunnable, 1000L)
     }
 
@@ -149,7 +155,14 @@ class MainActivity : Activity() {
         if (applyLaunchOverrides(intent)) {
             hudView.mirrorEnabled = prefs.mirrorEnabled
             hudView.theme = HudTheme.fromId(prefs.themeId)
+            if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
+                ambientLightController?.start()
+            } else {
+                ambientLightController?.stop()
+            }
+            applyBrightness()
             updateButtonLabels()
+            updateStatusText()
         }
     }
 
@@ -164,6 +177,10 @@ class MainActivity : Activity() {
             prefs.mirrorEnabled = intent.getBooleanExtra("mirror", prefs.mirrorEnabled)
             changed = true
         }
+        if (intent.hasExtra("auto_brightness")) {
+            prefs.autoBrightnessEnabled = intent.getBooleanExtra("auto_brightness", prefs.autoBrightnessEnabled)
+            changed = true
+        }
         return changed
     }
 
@@ -172,12 +189,25 @@ class MainActivity : Activity() {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
+            ambientLightController?.start()
+        }
+    }
+
+    override fun onPause() {
+        ambientLightController?.stop()
+        super.onPause()
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         unregisterPowerEvents()
         udpReceiver?.stop()
         mediaServer?.stop()
         thermalMonitor?.stop()
+        ambientLightController?.stop()
         super.onDestroy()
     }
 
@@ -217,27 +247,52 @@ class MainActivity : Activity() {
     }
 
     private fun startServices() {
-        udpReceiver = TelemetryUdpReceiver(prefs.udpPort) { data, stats ->
-            lastStats = stats
-            hudView.updateTelemetry(data, stats)
-        }.also { it.start() }
-
-        mediaServer = MediaTcpServer(prefs.tcpPort, artCache) { media ->
-            hudView.updateMedia(media)
-            Log.i(
-                TAG,
-                "Media updated: track=${media.trackId} title='${media.title}' cached=${media.fromCache} hasArt=${media.artwork != null}"
-            )
-        }.also { it.start() }
+        startNetworkServices()
 
         thermalMonitor = ThermalPowerMonitor(this) { state ->
             lastThermal = state
             hudView.updateThermal(state)
             mainHandler.post {
                 applyBrightness()
+                updateButtonLabels()
                 updateStatusText()
             }
         }.also { it.start() }
+
+        ambientLightController = AmbientLightController(this) { _, _ ->
+            applyBrightness()
+            updateButtonLabels()
+            updateStatusText()
+        }.also {
+            if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
+                it.start()
+            }
+        }
+    }
+
+    private fun startNetworkServices() {
+        if (udpReceiver == null) {
+            udpReceiver = TelemetryUdpReceiver(prefs.udpPort) { data, stats ->
+                lastStats = stats
+                hudView.updateTelemetry(data, stats)
+            }.also { it.start() }
+        }
+        if (mediaServer == null) {
+            mediaServer = MediaTcpServer(prefs.tcpPort, artCache) { media ->
+                hudView.updateMedia(media)
+                Log.i(
+                    TAG,
+                    "Media updated: track=${media.trackId} title='${media.title}' cached=${media.fromCache} hasArt=${media.artwork != null}"
+                )
+            }.also { it.start() }
+        }
+    }
+
+    private fun stopNetworkServices() {
+        udpReceiver?.stop()
+        udpReceiver = null
+        mediaServer?.stop()
+        mediaServer = null
     }
 
     private fun registerPowerEvents() {
@@ -266,6 +321,10 @@ class MainActivity : Activity() {
 
     private fun handlePowerDisconnected() {
         if (!prefs.autoSleepOnUnplug) return
+        if (ThermalPowerMonitor.isExternalVbusPresent() == true) {
+            Log.i(TAG, "USB disconnect ignored in Activity: external 5V VBUS still present (ACC idle)")
+            return
+        }
         mainHandler.removeCallbacks(unplugCountdownRunnable)
         unplugRemainingSec = prefs.unplugSleepDelaySec
         Log.i(TAG, "USB disconnected: sleep countdown started (${unplugRemainingSec}s)")
@@ -277,19 +336,59 @@ class MainActivity : Activity() {
         unplugRemainingSec = 0
         hudView.unplugCountdownSec = 0
         hudView.blankedForSleep = false
+
+        try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm != null && !pm.isInteractive) {
+                @Suppress("DEPRECATION")
+                val wl = pm.newWakeLock(
+                    PowerManager.SCREEN_BRIGHT_WAKE_LOCK or
+                        PowerManager.ACQUIRE_CAUSES_WAKEUP or
+                        PowerManager.ON_AFTER_RELEASE,
+                    "CasperHUD:ActivityWake"
+                )
+                wl.setReferenceCounted(false)
+                wl.acquire(3000L)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Activity WakeLock failed: ${e.message}")
+        }
+
+        try {
+            val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && km != null && km.isKeyguardLocked) {
+                km.requestDismissKeyguard(this, null)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "requestDismissKeyguard failed: ${e.message}")
+        }
+
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        startNetworkServices()
+        thermalMonitor?.setLowPowerMode(false)
+        if (prefs.autoBrightnessEnabled) {
+            ambientLightController?.start()
+        }
+        mainHandler.removeCallbacks(statusRefreshRunnable)
+        mainHandler.postDelayed(statusRefreshRunnable, 1000L)
         applyBrightness()
+        updateButtonLabels()
+        updateStatusText()
         Log.i(TAG, "Wake restored ($reason)")
     }
 
     private fun enterLowPowerSleep() {
         hudView.unplugCountdownSec = 0
         hudView.blankedForSleep = true
+        ambientLightController?.stop()
+        mainHandler.removeCallbacks(statusRefreshRunnable)
+        thermalMonitor?.setLowPowerMode(true)
+        stopNetworkServices()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val lp = window.attributes
         lp.screenBrightness = 0.01f
         window.attributes = lp
-        Log.i(TAG, "Unplug countdown expired: screen blanked & keep-screen-on cleared")
+        Log.i(TAG, "Unplug countdown expired: screen blanked, sockets & polling paused")
     }
 
     private fun buildControlBar(): LinearLayout {
@@ -331,26 +430,50 @@ class MainActivity : Activity() {
         bar.addView(artBtn, chipLp())
 
         val dimDown = makeChipButton("밝기 -") {
-            prefs.brightness = prefs.brightness - 0.15f
+            if (prefs.autoBrightnessEnabled) {
+                val base = getEffectiveBrightness()
+                prefs.autoBrightnessEnabled = false
+                ambientLightController?.stop()
+                prefs.brightness = base - 0.15f
+            } else {
+                prefs.brightness = prefs.brightness - 0.15f
+            }
             applyBrightness()
             updateButtonLabels()
+            updateStatusText()
             scheduleHideControls(5000L)
         }
         bar.addView(dimDown, chipLp())
 
         brightnessBtn = makeChipButton("") {
-            // Quick Night / Day toggle
-            prefs.brightness = if (prefs.brightness > 0.50f) 0.25f else 0.90f
+            val enableAuto = !prefs.autoBrightnessEnabled
+            if (enableAuto) {
+                prefs.autoBrightnessEnabled = true
+                ambientLightController?.start()
+            } else {
+                prefs.brightness = getEffectiveBrightness()
+                prefs.autoBrightnessEnabled = false
+                ambientLightController?.stop()
+            }
             applyBrightness()
             updateButtonLabels()
+            updateStatusText()
             scheduleHideControls(5000L)
         }
         bar.addView(brightnessBtn, chipLp())
 
         val dimUp = makeChipButton("밝기 +") {
-            prefs.brightness = prefs.brightness + 0.15f
+            if (prefs.autoBrightnessEnabled) {
+                val base = getEffectiveBrightness()
+                prefs.autoBrightnessEnabled = false
+                ambientLightController?.stop()
+                prefs.brightness = base + 0.15f
+            } else {
+                prefs.brightness = prefs.brightness + 0.15f
+            }
             applyBrightness()
             updateButtonLabels()
+            updateStatusText()
             scheduleHideControls(5000L)
         }
         bar.addView(dimUp, chipLp())
@@ -425,8 +548,8 @@ class MainActivity : Activity() {
             HudPrefs.ART_MODE_FULL -> "아트: 원본"
             else -> "아트: 숨김"
         }
-        val effective = getEffectiveBrightness()
-        brightnessBtn.text = "${(effective * 100).toInt()}%"
+        val pct = (getEffectiveBrightness() * 100).toInt()
+        brightnessBtn.text = if (prefs.autoBrightnessEnabled) "자동 $pct%" else "수동 $pct%"
     }
 
     private fun applyBrightness() {
@@ -437,24 +560,38 @@ class MainActivity : Activity() {
     }
 
     private fun getEffectiveBrightness(): Float {
+        val base = if (prefs.autoBrightnessEnabled && (ambientLightController?.hasReading == true)) {
+            ambientLightController!!.currentBrightness
+        } else {
+            prefs.brightness
+        }
         val cap = when (lastThermal?.thermalLevel ?: ThermalLevel.NORMAL) {
             ThermalLevel.CRITICAL -> 0.25f
             ThermalLevel.CAUTION -> 0.45f
             ThermalLevel.NORMAL -> 1.0f
         }
-        return prefs.brightness.coerceIn(0.10f, cap)
+        return base.coerceIn(0.10f, cap)
     }
 
     private fun updateStatusText() {
         val stats = lastStats
         val th = lastThermal
         val ip = getLocalIpv4() ?: "Wi-Fi 없음"
+        val luxStr = ambientLightController?.let {
+            if (it.hasReading) "${it.lastLux.toInt()}lx"
+            else if (it.isAvailable) "조도대기"
+            else "센서없음"
+        } ?: ""
         val line1 = "$ip  :${prefs.udpPort}/:${prefs.tcpPort}  ${"%.1f".format(stats?.hz ?: 0f)}Hz  seq:${stats?.lastSeq ?: -1}  drop:${stats?.droppedOutOfOrder ?: 0}"
+        val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용 (루팅 필요)" else ""
         val line2 = if (th != null) {
-            "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · ${th.accStatusSummary}"
+            "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"
         } else {
-            "배터리 대기 · 비루팅"
+            "배터리 대기 · $luxStr"
         }
+        statusText.setTextColor(
+            if (th?.chargeLimitWarning == true) 0xFFFFB74D.toInt() else Color.rgb(200, 200, 200)
+        )
         statusText.text = "$line1\n$line2"
     }
 

@@ -34,59 +34,46 @@
 
 ---
 
-## 2. 선택 확장: 루팅(Magisk) + ACC 연동 가이드
+## 2. 루팅(Magisk) + ACC 45~55% 및 자동 부팅 통합 (`root/`)
 
-갤럭시 S9 한국판(`SM-G960N`, Exynos 9810)에서 배터리를 장기간 차량에 상시 장착해야 할 경우, Magisk 루팅 후 **ACC(Advanced Charging Controller)** 모듈을 적용해 45~60% 충전 유지 및 고온 충전 차단을 구성할 수 있습니다.
+갤럭시 S9 한국판(`SM-G960N`, `starlteks`, Android 10 `QP1A.190711.020.G960NKSU5FVG2`)에서 배터리를 장기간 차량에 상시 장착할 수 있도록 **`root/` 자동화 스크립트**와 **앱 내 실시간 ACC 상태·기상 로직**이 통합되어 있습니다.
 
-### 2.1 ACC 설치 및 권장 설정
-1. Magisk로 루팅 후 ACC 최신 릴리스 zip 플래시 및 재부팅
-2. Termux 또는 `adb shell su`에서 권장 파라미터 적용:
-   ```sh
-   # 60% 도달 시 충전 중지(pause_capacity), 45% 이하 재충전(resume_capacity)
-   # 42°C 이상 시 강제 충전 차단(max_temp), 재개 37°C, 쿨다운 간격 조정
-   acc -s pc=60 rc=45 sc=10 mt=42 rt=37 mcc=500
-   acc -s prioritize_batt_idle_mode=true
-   ```
-3. 동작 상태 확인:
-   ```sh
-   acc -i
-   acc -t   # 현재 S9 커널에서 지원하는 충전 차단/바이패스 컨트롤 스위치 테스트
-   ```
-   > Exynos 9810 S9 커널은 `/sys/class/power_supply/battery/batt_slate_mode` 또는 `store_mode` 스위치를 통해 충전 중지 및 배터리 유지 모드를 지원하는 경우가 많습니다. `acc -t` 출력에서 `idleMode: true` 항목을 우선 선택하세요.
+### 2.1 제공 스크립트 (`root/`)
+| 스크립트 | 용도 |
+|---|---|
+| `root/check_root_status.ps1` | `su`/Magisk, ACC 모듈·데몬·설정, `/system/bin/lpm`, 배터리/`vbus_value` 상태 점검 |
+| `root/setup_acc_50.ps1` / `setup_acc_50.sh` | `pc=55`, `rc=45`, `mt=42`, `ct=38`, `prioritize_batt_idle_mode=true` 적용 및 `accd` 재시작·검증 |
+| `root/setup_autoboot_lpm.sh` | `/system/bin/lpm` 원본 `.bak` 백업 후 자동 부팅 스크립트 교체 (파티션 rw 안전 가드 포함) |
+| `root/restore_lpm.sh` | `/system/bin/lpm.bak`을 원본으로 복구 |
 
-### 2.2 `ThermalPowerMonitor.kt` 내 ACC 체크 훅 구조
-현재 앱은 루트 권한(`su`)을 호출하지 않는 **안전한 비루팅 파일 존재 프로브**만 수행합니다:
+### 2.2 실행 순서
+```powershell
+# 1) 루팅 / Magisk / ACC / lpm 상태 점검
+.\root\check_root_status.ps1
 
-```kotlin
-private fun probeAccHook(): Pair<Boolean, String> {
-    val candidates = listOf(
-        "/dev/.vr25/acc/acc.sh",
-        "/data/adb/vr25/acc/acc.sh",
-        "/sbin/acc"
-    )
-    val found = candidates.firstOrNull { File(it).exists() }
-    return if (found != null) {
-        true to "ACC hook detected ($found)"
-    } else {
-        false to "Non-root (ACC hook ready)"
-    }
-}
+# 2) ACC 45~55% / 42°C 충전 차단 적용 및 검증
+.\root\setup_acc_50.ps1
 ```
+> **참고**: vr25 ACC(`v2023.10.16` 검증)는 Magisk `service.sh`를 통해 부팅 시 `config.txt`와 `accd`를 자동 적용하므로 별도의 `apply_on_boot=true` 옵션 없이 `/data/adb/modules/acc/disable` 플래그만 제거하면 됩니다.
 
-루팅 완료 후 앱 내부에서 실시간 ACC 상태(충전 정지 여부, 현재 전류, 제한 퍼센트)를 HUD 설정 오버레이에 표시하려면 `ThermalPowerMonitor.kt`의 `probeAccHook()`를 아래처럼 확장하면 됩니다(반드시 **별도 저우선순위 워커 스레드**에서만 10~30초 주기로 호출해 UDP 수신 스레드를 절대 건드리지 마세요):
+### 2.3 앱 연동 로직 (`ThermalPowerMonitor.kt`, `PowerConnectionReceiver.kt`, `MainActivity.kt`)
+- **ACC 실시간 상태 표시**: ACC 감지 시 백그라운드 저우선순위 워커(`hud-acc-poll`, 15초 주기, `2.5s` 타임아웃)가 `config.txt`와 `acc -i`를 읽어 상태바에 **`ACC 45-55% (IDLE)`** 형태로 표시합니다.
+- **비루팅 고잔량 경고**: 비루팅 상태에서 USB 전원 연결 + 배터리 **80% 이상**이면 상태바에 **`⚠ 충전 제한 미적용 (루팅 필요)`** 경고를 주황색으로 표시합니다.
+- **Magisk 권한 안내**: 앱이 `su`를 1회 호출했을 때 거부되면(`exit != 0`) 팝업 반복을 막기 위해 자동 폴링을 즉시 중지하고 `ACC 감지됨 (권한 필요)`로 표시합니다. Magisk 앱 → 수퍼유저 탭에서 `Casper S9 HUD`(`com.casper.s9hud`)에 권한을 허용하면 실시간 ACC 상태가 표시됩니다.
+- **ACC 안전 전원 분리 가드 (`vbus_value`)**: 삼성 S9 커널은 ACC가 `batt_slate_mode=1`(충전 차단/아이들)로 전환할 때 `usb/online`을 `0`으로 내려 `ACTION_POWER_DISCONNECTED`가 발생할 수 있습니다. 앱은 `/sys/class/sec/switch/vbus_value >= 4`(외부 5V 유지 여부)를 먼저 확인해 실제 시동 OFF일 때만 15초 절전 카운트다운을 시작합니다.
+- **빠른 기상 & 저전력 대기**:
+  - 시동 ON(`ACTION_POWER_CONNECTED` / `BOOT_COMPLETED`): `SCREEN_BRIGHT_WAKE_LOCK | ACQUIRE_CAUSES_WAKEUP` 단기 WakeLock(5초)으로 즉시 화면을 깨우고 `MainActivity`를 최상단으로 복귀시킵니다.
+  - 시동 OFF(15초 만료): 화면 소등(`0.01f`) + `FLAG_KEEP_SCREEN_ON` 해제 + 조도센서/UDP/TCP/상태 갱신/ACC 폴링을 중지해 대기 전력을 최소화하며, 터치 또는 전원 재연결 시 즉시 복구됩니다.
 
-```kotlin
-// 루팅 기기 전용 확장 예시 (비루팅 기본 빌드에서는 미호출)
-// Runtime.getRuntime().exec(arrayOf("su", "-c", "acc -i"))
-// 출력에서 STATUS, CAPACITY, TEMP, CURRENT_NOW, PAUSE_CAPACITY 파싱
+### 2.4 시동 ON 자동 부팅 (Samsung `lpm` 교체 / 복구)
+배터리가 완전 방전되었거나 전원이 완전히 꺼진 상태에서 USB 전원이 들어오면 충전 애니메이션 대신 즉시 부팅되도록 합니다. (실행은 필요 시 수동으로 진행하세요.)
+```powershell
+# 교체 (원본은 /system/bin/lpm.bak 에 자동 백업, rw 마운트 실패 시 안전 중단)
+adb push root\setup_autoboot_lpm.sh /data/local/tmp/
+adb shell "su -c 'sh /data/local/tmp/setup_autoboot_lpm.sh'"
+
+# 복구
+adb push root\restore_lpm.sh /data/local/tmp/
+adb shell "su -c 'sh /data/local/tmp/restore_lpm.sh'"
 ```
-
-### 2.3 시동 ON 시 자동 부팅 (Samsung `lpm` 오버레이)
-배터리가 완전히 방전되었거나 전원을 껐다 켠 뒤 USB 전원이 인가되었을 때 **충전 애니메이션 화면(`lpm`) 대신 즉시 부팅**하게 하려면(Magisk 필수):
-- Magisk 모듈로 `/system/bin/lpm`(또는 `/vendor/bin/lpm` — 모델/펌웨어에 따라 확인)을 아래 셸 스크립트로 오버레이합니다:
-  ```sh
-  #!/system/bin/sh
-  /system/bin/reboot
-  ```
-- 실행 권한 `chmod 755` 부여 후 재부팅하면, 차량 시동 ON -> USB 전원 인가 -> 자동 부팅 -> `PowerConnectionReceiver` (`BOOT_COMPLETED`) -> `Casper-S9-HUD` 자동 실행까지 무인 동작이 가능합니다.
-- 주의: 배터리 완전 방전 직후 무한 리부트를 막기 위해 실제 적용 시 최소 전압/잔량 체크 또는 3초 지연 로직을 추가하는 것을 권장합니다.
+> Android 10 system-as-root(SAR) 구조에서 `/system`이 읽기 전용으로 유지되면 스크립트가 원본을 건드리지 않고 안전하게 중단합니다. 그 경우 Magisk 모듈 오버레이로 동일 스크립트를 배치하세요.

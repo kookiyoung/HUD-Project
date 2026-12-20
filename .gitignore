@@ -19,3 +19,6 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Rooting tools, stock firmware, patched images, and device backups
+rooting/
