@@ -27,6 +27,10 @@ class HudPrefs(context: Context) {
         get() = prefs.getInt(KEY_THEME_ID, 0).coerceIn(0, 3)
         set(value) = prefs.edit().putInt(KEY_THEME_ID, value.coerceIn(0, 3)).apply()
 
+    var cameraViewMode: Boolean
+        get() = prefs.getBoolean(KEY_CAMERA_VIEW_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_CAMERA_VIEW_MODE, value).apply()
+
     var autoSleepOnUnplug: Boolean
         get() = prefs.getBoolean(KEY_AUTO_SLEEP, true)
         set(value) = prefs.edit().putBoolean(KEY_AUTO_SLEEP, value).apply()
@@ -50,6 +54,7 @@ class HudPrefs(context: Context) {
         const val KEY_AUTO_BRIGHTNESS = "auto_brightness_enabled"
         const val KEY_ART_DIM_MODE = "art_dim_mode"
         const val KEY_THEME_ID = "theme_id"
+        const val KEY_CAMERA_VIEW_MODE = "camera_view_mode"
         const val KEY_AUTO_SLEEP = "auto_sleep_on_unplug"
         const val KEY_UNPLUG_DELAY_SEC = "unplug_sleep_delay_sec"
         const val KEY_UDP_PORT = "udp_port"

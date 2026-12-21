@@ -236,4 +236,62 @@ class HudProtocolTest {
         assertFalse(ThermalPowerMonitor.shouldWarnUnprotectedCharge(false, 95, false))
         assertFalse(ThermalPowerMonitor.shouldWarnUnprotectedCharge(true, 95, true))
     }
+
+    @Test
+    fun hudThemes_enforceFullWhitePrimaryLuminance() {
+        val pureWhite = 0xFFFFFFFF.toInt()
+        for (theme in HudTheme.values()) {
+            assertEquals("${theme.name} tbtColor", pureWhite, theme.tbtColor)
+            assertEquals("${theme.name} distColor", pureWhite, theme.distColor)
+            assertEquals("${theme.name} speedColor", pureWhite, theme.speedColor)
+            assertEquals("${theme.name} unitColor", pureWhite, theme.unitColor)
+            assertEquals("${theme.name} subTextColor", pureWhite, theme.subTextColor)
+            assertEquals("${theme.name} recLaneColor", pureWhite, theme.recLaneColor)
+            assertTrue("${theme.name} auraColor should have alpha", (theme.auraColor ushr 24) > 0)
+        }
+    }
+
+    @Test
+    fun usbFrameCodec_roundTripAndResync() {
+        val telemetryJson = """{"type":"telemetry","seq":77,"speed_kmh":88,"dir":"LEFT","dist_m":240}"""
+        val f1 = UsbFrameCodec.encodeFrame(
+            UsbFrameCodec.TYPE_TELEMETRY,
+            telemetryJson.toByteArray(Charsets.UTF_8)
+        )
+        val camBytes = byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8)
+        val camPayload = UsbFrameCodec.encodeCameraPayload(
+            format = UsbFrameCodec.CAM_FMT_JPEG,
+            width = 320,
+            height = 240,
+            seq = 42,
+            sentElapsedMs = 987654321L,
+            pixelBytes = camBytes
+        )
+        val f2 = UsbFrameCodec.encodeFrame(UsbFrameCodec.TYPE_CAMERA, camPayload)
+
+        // Prepend random noise bytes to verify magic resynchronization
+        val streamBytes = byteArrayOf(0x00, 0x43, 0x99.toByte(), 0x43, 0x48) + f1 + f2
+        val input = java.io.ByteArrayInputStream(streamBytes)
+
+        val decoded1 = UsbFrameCodec.readNextFrame(input)
+        assertNotNull(decoded1)
+        assertEquals(UsbFrameCodec.TYPE_TELEMETRY, decoded1!!.type)
+        val parsedTel = PacketParser.parseTelemetry(String(decoded1.payload, Charsets.UTF_8), 5000L)
+        assertNotNull(parsedTel)
+        assertEquals(77L, parsedTel!!.seq)
+        assertEquals(88, parsedTel.speedKmh)
+
+        val decoded2 = UsbFrameCodec.readNextFrame(input)
+        assertNotNull(decoded2)
+        assertEquals(UsbFrameCodec.TYPE_CAMERA, decoded2!!.type)
+        val parsedCam = UsbFrameCodec.decodeCameraPayload(decoded2.payload)
+        assertNotNull(parsedCam)
+        assertEquals(UsbFrameCodec.CAM_FMT_JPEG, parsedCam!!.format)
+        assertEquals(320, parsedCam.width)
+        assertEquals(240, parsedCam.height)
+        assertEquals(42, parsedCam.seq)
+        assertEquals(987654321L, parsedCam.sentElapsedMs)
+        assertEquals(8, parsedCam.dataLength)
+        assertNull(UsbFrameCodec.readNextFrame(input))
+    }
 }

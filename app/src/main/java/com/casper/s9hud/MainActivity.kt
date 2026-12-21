@@ -34,19 +34,24 @@ class MainActivity : Activity() {
     private lateinit var artCache: AlbumArtCache
     private lateinit var controlBar: LinearLayout
     private lateinit var mirrorBtn: Button
+    private lateinit var modeBtn: Button
     private lateinit var themeBtn: Button
     private lateinit var artBtn: Button
     private lateinit var brightnessBtn: Button
     private lateinit var statusText: TextView
 
-    private var udpReceiver: TelemetryUdpReceiver? = null
     private var mediaServer: MediaTcpServer? = null
+    private var usbLink: UsbAccessoryLink? = null
+    private var chudTcpConnected = false
+    private var chudTcpDetail = ""
     private var thermalMonitor: ThermalPowerMonitor? = null
     private var ambientLightController: AmbientLightController? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastStats: TelemetryStats? = null
     private var lastThermal: ThermalPowerState? = null
+    private var usbState: UsbLinkState = UsbLinkState.DISCONNECTED
+    private var usbDetail: String = "대기 중"
     private var unplugRemainingSec = 0
     private var powerReceiverRegistered = false
 
@@ -101,6 +106,7 @@ class MainActivity : Activity() {
         hudView = HudView(this).apply {
             applyLaunchOverrides(intent)
             mirrorEnabled = prefs.mirrorEnabled
+            cameraViewMode = prefs.cameraViewMode
             artDimMode = prefs.artDimMode
             theme = HudTheme.fromId(prefs.themeId)
             localEndpointHint = formatLocalEndpoint()
@@ -139,6 +145,7 @@ class MainActivity : Activity() {
         scheduleHideControls(5000L)
 
         startServices()
+        usbLink?.handleIntent(intent)
         registerPowerEvents()
         if (intent?.getStringExtra(PowerConnectionReceiver.EXTRA_POWER_EVENT) == PowerConnectionReceiver.EVENT_CONNECTED) {
             handlePowerConnected()
@@ -152,8 +159,10 @@ class MainActivity : Activity() {
         if (event == PowerConnectionReceiver.EVENT_CONNECTED) {
             handlePowerConnected()
         }
+        usbLink?.handleIntent(intent)
         if (applyLaunchOverrides(intent)) {
             hudView.mirrorEnabled = prefs.mirrorEnabled
+            hudView.cameraViewMode = prefs.cameraViewMode
             hudView.theme = HudTheme.fromId(prefs.themeId)
             if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
                 ambientLightController?.start()
@@ -181,6 +190,10 @@ class MainActivity : Activity() {
             prefs.autoBrightnessEnabled = intent.getBooleanExtra("auto_brightness", prefs.autoBrightnessEnabled)
             changed = true
         }
+        if (intent.hasExtra("cam_mode")) {
+            prefs.cameraViewMode = intent.getBooleanExtra("cam_mode", prefs.cameraViewMode)
+            changed = true
+        }
         return changed
     }
 
@@ -191,6 +204,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (!hudView.blankedForSleep) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        usbLink?.scanExistingAccessories()
         if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
             ambientLightController?.start()
         }
@@ -204,14 +221,15 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         unregisterPowerEvents()
-        udpReceiver?.stop()
         mediaServer?.stop()
+        usbLink?.stop()
         thermalMonitor?.stop()
         ambientLightController?.stop()
         super.onDestroy()
     }
 
     private fun configureWindow() {
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -271,28 +289,67 @@ class MainActivity : Activity() {
     }
 
     private fun startNetworkServices() {
-        if (udpReceiver == null) {
-            udpReceiver = TelemetryUdpReceiver(prefs.udpPort) { data, stats ->
-                lastStats = stats
-                hudView.updateTelemetry(data, stats)
-            }.also { it.start() }
-        }
         if (mediaServer == null) {
-            mediaServer = MediaTcpServer(prefs.tcpPort, artCache) { media ->
-                hudView.updateMedia(media)
-                Log.i(
-                    TAG,
-                    "Media updated: track=${media.trackId} title='${media.title}' cached=${media.fromCache} hasArt=${media.artwork != null}"
-                )
-            }.also { it.start() }
+            mediaServer = MediaTcpServer(
+                port = prefs.tcpPort,
+                artCache = artCache,
+                onMedia = { media ->
+                    hudView.updateMedia(media)
+                    Log.i(
+                        TAG,
+                        "Media updated: track=${media.trackId} title='${media.title}' cached=${media.fromCache} hasArt=${media.artwork != null}"
+                    )
+                },
+                onChudTelemetry = { data, stats ->
+                    lastStats = stats
+                    hudView.updateTelemetry(data, stats)
+                },
+                onChudCameraFrame = { camFrame ->
+                    hudView.updateCameraFrame(camFrame)
+                },
+                onChudStreamState = { connected, detail ->
+                    chudTcpConnected = connected
+                    chudTcpDetail = detail
+                    mainHandler.post {
+                        hudView.localEndpointHint = formatLocalEndpoint()
+                        updateStatusText()
+                    }
+                }
+            ).also { it.start() }
+        }
+        if (usbLink == null) {
+            usbLink = UsbAccessoryLink(
+                context = this,
+                artCache = artCache,
+                onTelemetry = { data, stats ->
+                    lastStats = stats
+                    hudView.updateTelemetry(data, stats)
+                },
+                onMedia = { media ->
+                    hudView.updateMedia(media)
+                },
+                onCameraFrame = { camFrame ->
+                    hudView.updateCameraFrame(camFrame)
+                },
+                onStateChanged = { state, detail ->
+                    usbState = state
+                    usbDetail = detail
+                    mainHandler.post {
+                        hudView.localEndpointHint = formatLocalEndpoint()
+                        updateStatusText()
+                    }
+                }
+            ).also { it.start() }
         }
     }
 
     private fun stopNetworkServices() {
-        udpReceiver?.stop()
-        udpReceiver = null
         mediaServer?.stop()
         mediaServer = null
+        usbLink?.stop()
+        usbLink = null
+        chudTcpConnected = false
+        hudView.updateCameraFrame(null)
     }
 
     private fun registerPowerEvents() {
@@ -410,6 +467,14 @@ class MainActivity : Activity() {
             scheduleHideControls(6000L)
         }
         bar.addView(mirrorBtn, chipLp())
+
+        modeBtn = makeChipButton("") {
+            prefs.cameraViewMode = !prefs.cameraViewMode
+            hudView.cameraViewMode = prefs.cameraViewMode
+            updateButtonLabels()
+            scheduleHideControls(6000L)
+        }
+        bar.addView(modeBtn, chipLp())
 
         themeBtn = makeChipButton("") {
             val nextId = (prefs.themeId + 1) % HudTheme.values().size
@@ -542,6 +607,7 @@ class MainActivity : Activity() {
 
     private fun updateButtonLabels() {
         mirrorBtn.text = if (prefs.mirrorEnabled) "미러: ON" else "정방향"
+        modeBtn.text = if (prefs.cameraViewMode) "모드: CAM" else "모드: HUD"
         themeBtn.text = "테마: ${HudTheme.fromId(prefs.themeId).shortLabel}"
         artBtn.text = when (prefs.artDimMode) {
             HudPrefs.ART_MODE_DIM_DESAT -> "아트: 억제"
@@ -576,13 +642,18 @@ class MainActivity : Activity() {
     private fun updateStatusText() {
         val stats = lastStats
         val th = lastThermal
-        val ip = getLocalIpv4() ?: "Wi-Fi 없음"
         val luxStr = ambientLightController?.let {
             if (it.hasReading) "${it.lastLux.toInt()}lx"
             else if (it.isAvailable) "조도대기"
             else "센서없음"
         } ?: ""
-        val line1 = "$ip  :${prefs.udpPort}/:${prefs.tcpPort}  ${"%.1f".format(stats?.hz ?: 0f)}Hz  seq:${stats?.lastSeq ?: -1}  drop:${stats?.droppedOutOfOrder ?: 0}"
+        val linkBadge = when {
+            usbState == UsbLinkState.CONNECTED -> "USB AOA 직결"
+            chudTcpConnected -> "CHUD 직결(검증)"
+            usbState == UsbLinkState.PERMISSION_REQUIRED -> "USB 권한대기"
+            else -> "USB AOA 대기"
+        }
+        val line1 = "$linkBadge · ${"%.1f".format(stats?.hz ?: 0f)}Hz  seq:${stats?.lastSeq ?: -1}  drop:${stats?.droppedOutOfOrder ?: 0}"
         val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용 (루팅 필요)" else ""
         val line2 = if (th != null) {
             "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"
@@ -596,8 +667,16 @@ class MainActivity : Activity() {
     }
 
     private fun formatLocalEndpoint(): String {
-        val ip = getLocalIpv4()
-        return if (ip != null) "$ip:${prefs.udpPort}" else ":${prefs.udpPort}"
+        if (usbState == UsbLinkState.CONNECTED) {
+            return "USB AOA 직결 · 데이터 대기 중"
+        }
+        if (chudTcpConnected) {
+            return "CHUD 스트림 직결 · 데이터 대기 중"
+        }
+        if (usbState == UsbLinkState.PERMISSION_REQUIRED) {
+            return "USB 액세서리 권한 허용 필요"
+        }
+        return "USB AOA 연결 대기 중"
     }
 
     private fun getLocalIpv4(): String? {

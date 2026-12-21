@@ -29,6 +29,7 @@ class HudView(context: Context) : View(context) {
     private val statsRef = AtomicReference<TelemetryStats?>(null)
     private val mediaRef = AtomicReference<MediaData?>(null)
     private val thermalRef = AtomicReference<ThermalPowerState?>(null)
+    private val cameraRef = AtomicReference<CameraFrameData?>(null)
 
     private val density = context.resources.displayMetrics.density
 
@@ -67,6 +68,15 @@ class HudView(context: Context) : View(context) {
         }
 
     @Volatile
+    var cameraViewMode: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
+        }
+
+    @Volatile
     var unplugCountdownSec: Int = 0
         set(value) {
             field = value
@@ -81,7 +91,7 @@ class HudView(context: Context) : View(context) {
         }
 
     @Volatile
-    var localEndpointHint: String = ":50500"
+    var localEndpointHint: String = "USB AOA 연결 대기 중"
         set(value) {
             field = value
             postInvalidateOnAnimation()
@@ -198,7 +208,7 @@ class HudView(context: Context) : View(context) {
 
     private val camRingPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = Color.rgb(255, 59, 48)
+        color = 0xFFFF2A2A.toInt()
     }
     private val camFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -213,12 +223,12 @@ class HudView(context: Context) : View(context) {
     }
     private val camIconFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.rgb(208, 214, 224)
+        color = Color.WHITE
     }
     private val camIconStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        color = Color.rgb(208, 214, 224)
+        color = Color.WHITE
     }
     private val camDistPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
@@ -239,18 +249,18 @@ class HudView(context: Context) : View(context) {
 
     private val mediaBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x26FFFFFF // Ultra-thin 15% alpha white border
+        color = 0x22FFFFFF // Minimal 1dp hair-thin rim
     }
     private val artPlaceholderFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.rgb(20, 22, 28)
+        color = Color.rgb(18, 20, 26)
     }
     private val artBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
-        color = 0x26FFFFFF // Unified 1dp 15% alpha rim
+        color = 0x22FFFFFF
     }
     private val mediaTitlePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(245, 245, 247)
+        color = Color.WHITE
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
     }
     private val mediaArtistPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -296,7 +306,16 @@ class HudView(context: Context) : View(context) {
     private var verticalDividerShader: LinearGradient? = null
     private var leftHDividerShader: LinearGradient? = null
     private var rightHDividerShader: LinearGradient? = null
-    private var tbtBodyShader: LinearGradient? = null
+
+    private val camMetaPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+    }
+    private val camMetaBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = 0xCC000000.toInt()
+    }
 
     init {
         setBackgroundColor(Color.BLACK)
@@ -306,33 +325,54 @@ class HudView(context: Context) : View(context) {
 
     private fun applyThemeStyles() {
         val t = theme
-        tbtGlowPaint.color = t.tbtColor
-        tbtHeadGlowPaint.color = t.tbtColor
-        tbtCorePaint.color = t.tbtColor
-        tbtHeadFillPaint.color = t.tbtColor
+        val aura = t.auraColor
+        val haloRgb = (aura and 0x00FFFFFF) or (0xFF shl 24)
 
-        distNumPaint.color = t.distColor
-        distUnitPaint.color = t.distColor
+        // ALL primary & white-spectrum elements are PURE #FFFFFF with subtle theme-tinted aura
+        tbtGlowPaint.color = haloRgb
+        tbtHeadGlowPaint.color = haloRgb
+        tbtCorePaint.shader = null
+        tbtHeadFillPaint.shader = null
+        tbtCorePaint.color = Color.WHITE
+        tbtHeadFillPaint.color = Color.WHITE
 
-        laneRecGlowPaint.color = t.recLaneColor
-        laneRecPaint.color = t.recLaneColor
-        laneRecFill.color = t.recLaneColor
+        distNumPaint.color = Color.WHITE
+        distNumPaint.setShadowLayer(dpPx(10f), 0f, 0f, aura)
+        distUnitPaint.color = Color.WHITE
+        distUnitPaint.setShadowLayer(dpPx(7f), 0f, 0f, aura)
+
+        laneRecGlowPaint.color = haloRgb
+        laneRecPaint.color = Color.WHITE
+        laneRecFill.color = Color.WHITE
         laneDimPaint.color = t.dimLaneColor
         laneDimFill.color = t.dimLaneColor
         laneBarPaint.color = t.recBracketColor
 
         speedPaint.textSkewX = if (t.italicSpeed) -0.13f else 0f
-        unitPaint.color = t.unitColor
+        speedPaint.setShadowLayer(dpPx(14f), 0f, 0f, aura)
+        unitPaint.color = Color.WHITE
+        unitPaint.setShadowLayer(dpPx(7f), 0f, 0f, aura)
         unitPaint.textSkewX = if (t.italicSpeed) -0.10f else 0f
 
-        arcGlowPaint.color = applyAlpha(t.tbtColor, 0x36)
-        arcActivePaint.color = t.tbtColor
+        arcGlowPaint.color = applyAlpha(haloRgb, 0x38)
+        arcActivePaint.color = haloRgb
         arcAccentPaint.color = t.arcAccentColor
 
-        camDistPaint.color = Color.rgb(232, 234, 240)
+        camLimitPaint.color = Color.WHITE
+        camLimitPaint.setShadowLayer(dpPx(5f), 0f, 0f, aura)
+        camDistPaint.color = Color.WHITE
+        camDistPaint.setShadowLayer(dpPx(6f), 0f, 0f, aura)
+        camIconFillPaint.color = Color.WHITE
+        camIconFillPaint.setShadowLayer(dpPx(4f), 0f, 0f, aura)
+        camIconStrokePaint.color = Color.WHITE
+        camIconStrokePaint.setShadowLayer(dpPx(4f), 0f, 0f, aura)
+
         mediaBorderPaint.color = t.mediaBorderColor
-        artBorderPaint.color = 0x26FFFFFF
-        mediaArtistPaint.color = t.subTextColor
+        artBorderPaint.color = 0x22FFFFFF
+        mediaTitlePaint.color = Color.WHITE
+        mediaTitlePaint.setShadowLayer(dpPx(6f), 0f, 0f, aura)
+        mediaArtistPaint.color = Color.WHITE
+        mediaArtistPaint.setShadowLayer(dpPx(5f), 0f, 0f, applyAlpha(aura, 0x6E))
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -352,9 +392,9 @@ class HudView(context: Context) : View(context) {
             Shader.TileMode.CLAMP
         )
         dividerGlowPaint.shader = verticalDividerShader
-        dividerGlowPaint.alpha = 55
+        dividerGlowPaint.alpha = 36
         dividerCorePaint.shader = verticalDividerShader
-        dividerCorePaint.alpha = 255
+        dividerCorePaint.alpha = 235
 
         leftHDividerShader = LinearGradient(
             w * 0.06f, h * 0.595f, w * 0.44f, h * 0.595f,
@@ -372,15 +412,9 @@ class HudView(context: Context) : View(context) {
         )
         rightHDividerPaint.shader = rightHDividerShader
 
-        // Subtle vertical gradient sheen across TBT arrow body
-        tbtBodyShader = LinearGradient(
-            0f, h * 0.18f, 0f, h * 0.50f,
-            t.tbtHighlightColor,
-            t.tbtColor,
-            Shader.TileMode.CLAMP
-        )
-        tbtCorePaint.shader = tbtBodyShader
-        tbtHeadFillPaint.shader = tbtBodyShader
+        // Keep TBT arrow pure #FFFFFF solid vector (no LinearGradient dimming)
+        tbtCorePaint.shader = null
+        tbtHeadFillPaint.shader = null
     }
 
     fun updateTelemetry(data: TelemetryData, stats: TelemetryStats) {
@@ -396,6 +430,11 @@ class HudView(context: Context) : View(context) {
 
     fun updateThermal(state: ThermalPowerState) {
         thermalRef.set(state)
+        postInvalidateOnAnimation()
+    }
+
+    fun updateCameraFrame(frame: CameraFrameData?) {
+        cameraRef.set(frame)
         postInvalidateOnAnimation()
     }
 
@@ -424,27 +463,31 @@ class HudView(context: Context) : View(context) {
         }
         canvas.translate(shiftX, shiftY)
 
-        drawCenterDivider(canvas, w, h)
-
-        if (!isStale && telemetry != null) {
-            drawNavigationZone(canvas, telemetry, w, h)
+        if (cameraViewMode) {
+            drawCameraBenchmarkScreen(canvas, telemetry, isStale, cameraRef.get(), nowMs, w, h)
         } else {
-            hintPaint.textSize = h * 0.044f
-            canvas.drawText("UDP $localEndpointHint 대기 중", w * 0.25f, h * 0.50f, hintPaint)
-        }
+            drawCenterDivider(canvas, w, h)
 
-        drawSpeedZone(canvas, if (isStale) null else telemetry, w, h, thermalLevel)
+            if (telemetry != null && !isStale) {
+                drawNavigationZone(canvas, telemetry, w, h)
+            } else {
+                hintPaint.textSize = h * 0.044f
+                canvas.drawText(localEndpointHint, w * 0.25f, h * 0.50f, hintPaint)
+            }
 
-        // Hide bottom media strip while control bar overlay is open so text never bleeds through
-        val media = mediaRef.get()
-        if (
-            media != null &&
-            !controlsOverlayOpen &&
-            artDimMode != HudPrefs.ART_MODE_HIDDEN &&
-            thermalLevel != ThermalLevel.CRITICAL
-        ) {
-            val hideArtForHeat = thermalLevel == ThermalLevel.CAUTION
-            drawMediaZone(canvas, media, w, h, hideArtForHeat)
+            drawSpeedZone(canvas, if (isStale) null else telemetry, w, h, thermalLevel)
+
+            // Hide bottom media strip while control bar overlay is open so text never bleeds through
+            val media = mediaRef.get()
+            if (
+                media != null &&
+                !controlsOverlayOpen &&
+                artDimMode != HudPrefs.ART_MODE_HIDDEN &&
+                thermalLevel != ThermalLevel.CRITICAL
+            ) {
+                val hideArtForHeat = thermalLevel == ThermalLevel.CAUTION
+                drawMediaZone(canvas, media, w, h, hideArtForHeat)
+            }
         }
 
         if (thermal != null && thermalLevel != ThermalLevel.NORMAL) {
@@ -469,8 +512,8 @@ class HudView(context: Context) : View(context) {
         val cx = w * 0.50f
         val yTop = h * 0.11f
         val yBot = h * 0.89f
-        dividerGlowPaint.strokeWidth = maxOf(5f, w * 0.0038f)
-        dividerCorePaint.strokeWidth = maxOf(1.8f, w * 0.0012f)
+        dividerGlowPaint.strokeWidth = maxOf(4f, w * 0.0028f)
+        dividerCorePaint.strokeWidth = maxOf(1.2f, w * 0.0009f)
         canvas.drawLine(cx, yTop, cx, yBot, dividerGlowPaint)
         canvas.drawLine(cx, yTop, cx, yBot, dividerCorePaint)
     }
@@ -478,8 +521,8 @@ class HudView(context: Context) : View(context) {
     private fun drawNavigationZone(canvas: Canvas, t: TelemetryData, w: Float, h: Float) {
         if (t.dir != TbtDirection.NONE) {
             val hasLanes = t.lanes.isNotEmpty()
-            // Vertically center [TBT Arrow + Distance] in the upper nav region (or full zone if no lanes)
-            val centerY = if (hasLanes) h * 0.345f else h * 0.48f
+            // Strictly center [TBT Arrow + Distance] vertically (upper zone if lanes shown, full height if not)
+            val centerY = if (hasLanes) h * 0.34f else h * 0.50f
             val box = h * 0.31f
 
             // Measure distance (+15% larger, no Korean direction label)
@@ -619,18 +662,18 @@ class HudView(context: Context) : View(context) {
     }
 
     private fun drawCircleLineBloom(canvas: Canvas, cx: Float, cy: Float, s: Float, coreW: Float) {
-        tbtGlowPaint.strokeWidth = coreW * 2.15f
-        tbtGlowPaint.alpha = 16
+        tbtGlowPaint.strokeWidth = coreW * 2.35f
+        tbtGlowPaint.alpha = 20
         canvas.drawCircle(cx, cy - s * 0.08f, s * 0.45f, tbtGlowPaint)
         canvas.drawLine(cx, cy + s * 0.94f, cx, cy + s * 0.38f, tbtGlowPaint)
 
-        tbtGlowPaint.strokeWidth = coreW * 1.65f
-        tbtGlowPaint.alpha = 24
-        canvas.drawCircle(cx, cy - s * 0.08f, s * 0.45f, tbtGlowPaint)
-        canvas.drawLine(cx, cy + s * 0.94f, cx, cy + s * 0.38f, tbtGlowPaint)
-
-        tbtGlowPaint.strokeWidth = coreW * 1.28f
+        tbtGlowPaint.strokeWidth = coreW * 1.75f
         tbtGlowPaint.alpha = 34
+        canvas.drawCircle(cx, cy - s * 0.08f, s * 0.45f, tbtGlowPaint)
+        canvas.drawLine(cx, cy + s * 0.94f, cx, cy + s * 0.38f, tbtGlowPaint)
+
+        tbtGlowPaint.strokeWidth = coreW * 1.32f
+        tbtGlowPaint.alpha = 48
         canvas.drawCircle(cx, cy - s * 0.08f, s * 0.45f, tbtGlowPaint)
         canvas.drawLine(cx, cy + s * 0.94f, cx, cy + s * 0.38f, tbtGlowPaint)
     }
@@ -643,20 +686,20 @@ class HudView(context: Context) : View(context) {
         headSize: Float,
         coreW: Float
     ) {
-        // Soft multi-pass ambient light bloom (zero harsh outline)
-        tbtGlowPaint.strokeWidth = coreW * 2.15f
-        tbtGlowPaint.alpha = 16
+        // Multi-pass theme-tinted aura around pure #FFFFFF core
+        tbtGlowPaint.strokeWidth = coreW * 2.35f
+        tbtGlowPaint.alpha = 20
         canvas.drawPath(pathA, tbtGlowPaint)
 
-        tbtGlowPaint.strokeWidth = coreW * 1.65f
-        tbtGlowPaint.alpha = 24
-        canvas.drawPath(pathA, tbtGlowPaint)
-
-        tbtGlowPaint.strokeWidth = coreW * 1.28f
+        tbtGlowPaint.strokeWidth = coreW * 1.75f
         tbtGlowPaint.alpha = 34
         canvas.drawPath(pathA, tbtGlowPaint)
 
-        // Crisp gradient-filled core
+        tbtGlowPaint.strokeWidth = coreW * 1.32f
+        tbtGlowPaint.alpha = 48
+        canvas.drawPath(pathA, tbtGlowPaint)
+
+        // Crisp pure #FFFFFF core
         canvas.drawPath(pathA, tbtCorePaint)
         drawArrowHead(canvas, tipX, tipY, angleDeg, headSize, true, tbtHeadFillPaint)
     }
@@ -703,8 +746,8 @@ class HudView(context: Context) : View(context) {
 
         val baseRecW = maxOf(5.5f, laneW * 0.088f)
         val baseDimW = maxOf(4.2f, laneW * 0.068f)
-        val barH = (3.5f * density).coerceIn(4f, 12f)
-        laneDividerPaint.strokeWidth = maxOf(1.2f, density * 0.6f)
+        val barH = (2.8f * density).coerceIn(3f, 9f)
+        laneDividerPaint.strokeWidth = maxOf(1.0f, density * 0.55f)
 
         for (i in 0 until count) {
             val lane = lanes[i]
@@ -725,14 +768,14 @@ class HudView(context: Context) : View(context) {
             val hasRight = lane.dirs.contains("RIGHT") || lane.dirs.contains("SLIGHT_RIGHT")
 
             if (lane.recommended) {
-                laneRecGlowPaint.strokeWidth = strokeW * 1.80f
-                laneRecGlowPaint.alpha = 18
+                laneRecGlowPaint.strokeWidth = strokeW * 1.95f
+                laneRecGlowPaint.alpha = 22
                 for (d in lane.dirs) {
                     val ox = compoundStemOffset(d, hasStraight, hasLeft, hasRight, scale)
                     drawLaneDirArrow(canvas, d, cx + ox, cy, scale, isCompound, laneRecGlowPaint, laneRecGlowPaint)
                 }
-                laneRecGlowPaint.strokeWidth = strokeW * 1.35f
-                laneRecGlowPaint.alpha = 28
+                laneRecGlowPaint.strokeWidth = strokeW * 1.40f
+                laneRecGlowPaint.alpha = 36
                 for (d in lane.dirs) {
                     val ox = compoundStemOffset(d, hasStraight, hasLeft, hasRight, scale)
                     drawLaneDirArrow(canvas, d, cx + ox, cy, scale, isCompound, laneRecGlowPaint, laneRecGlowPaint)
@@ -767,13 +810,13 @@ class HudView(context: Context) : View(context) {
         s: Float
     ): Float {
         if (hasStraight && hasLeft && !hasRight) {
-            return s * 0.24f // Shared right trunk; LEFT bends cleanly left away from STRAIGHT
+            return s * 0.28f // Shared right trunk; LEFT bends cleanly left away from STRAIGHT
         }
         if (hasStraight && hasRight && !hasLeft) {
-            return -s * 0.24f // Shared left trunk; RIGHT bends cleanly right away from STRAIGHT
+            return -s * 0.28f // Shared left trunk; RIGHT bends cleanly right away from STRAIGHT
         }
         if (!hasStraight && hasLeft && hasRight) {
-            return if (dir.contains("LEFT")) -s * 0.12f else s * 0.12f
+            return if (dir.contains("LEFT")) -s * 0.14f else s * 0.14f
         }
         return 0f
     }
@@ -859,22 +902,41 @@ class HudView(context: Context) : View(context) {
             drawSpeedArcGauge(canvas, zoneCx, h * 0.37f, h * 0.365f, speedKmh)
         }
 
-        // Tight-tracked speed digits + km/h aligned strictly on the same baseline
+        // Tight-tracked Full White speed digits + km/h with theme-tinted aura
         speedPaint.textSize = h * 0.305f
         unitPaint.textSize = h * 0.068f
         val speedStr = if (t == null) "--" else speedKmh.toString()
-        speedPaint.color = when {
-            t == null -> Color.rgb(92, 92, 100)
-            camLimit > 0 && speedKmh > camLimit -> Color.rgb(255, 59, 48)
-            camLimit > 0 && speedKmh >= camLimit - 5 -> Color.rgb(255, 193, 7)
-            thermalLevel == ThermalLevel.CRITICAL -> applyAlpha(theme.speedColor, 0xD8)
-            else -> theme.speedColor
+        when {
+            t == null -> {
+                speedPaint.color = Color.rgb(92, 92, 100)
+                speedPaint.clearShadowLayer()
+            }
+            camLimit > 0 && speedKmh > camLimit -> {
+                speedPaint.color = 0xFFFF2A2A.toInt()
+                speedPaint.setShadowLayer(dpPx(12f), 0f, 0f, 0x88FF2A2A.toInt())
+            }
+            camLimit > 0 && speedKmh >= camLimit - 5 -> {
+                speedPaint.color = Color.rgb(255, 193, 7)
+                speedPaint.setShadowLayer(dpPx(12f), 0f, 0f, 0x88FFC107.toInt())
+            }
+            thermalLevel == ThermalLevel.CRITICAL -> {
+                speedPaint.color = 0xE8FFFFFF.toInt()
+                speedPaint.setShadowLayer(dpPx(10f), 0f, 0f, theme.auraColor)
+            }
+            else -> {
+                speedPaint.color = Color.WHITE
+                speedPaint.setShadowLayer(dpPx(14f), 0f, 0f, theme.auraColor)
+            }
         }
-        val speedCx = w * 0.715f
+        val speedW = speedPaint.measureText(speedStr)
+        val unitW = unitPaint.measureText("km/h")
+        val unitGap = w * 0.010f
+        val totalSpeedW = speedW + unitGap + unitW
+        val blockStartX = zoneCx - totalSpeedW * 0.5f
+        val speedCx = blockStartX + speedW * 0.5f
         val speedBaselineY = h * 0.405f
         canvas.drawText(speedStr, speedCx, speedBaselineY, speedPaint)
-        val halfSpeedW = speedPaint.measureText(speedStr) * 0.5f
-        canvas.drawText("km/h", speedCx + halfSpeedW + w * 0.010f, speedBaselineY, unitPaint)
+        canvas.drawText("km/h", blockStartX + speedW + unitGap, speedBaselineY, unitPaint)
 
         if (t != null && camLimit > 0) {
             drawCameraRow(canvas, t, zoneCx, h * 0.545f, h)
@@ -1089,11 +1151,84 @@ class HudView(context: Context) : View(context) {
         }
     }
 
+    private fun drawCameraBenchmarkScreen(
+        canvas: Canvas,
+        t: TelemetryData?,
+        isStale: Boolean,
+        frame: CameraFrameData?,
+        nowMs: Long,
+        w: Float,
+        h: Float
+    ) {
+        val barH = h * 0.11f
+        val hasFresh = frame != null && (nowMs - frame.receivedAtMs) <= CAMERA_TIMEOUT_MS && !frame.bitmap.isRecycled
+
+        // Top compact telemetry & throughput bar (auto-fits width cleanly)
+        rectB.set(0f, 0f, w, barH)
+        canvas.drawRect(rectB, camMetaBgPaint)
+        val spdText = if (t != null && !isStale) "${t.speedKmh}km/h" else "--km/h"
+        val topLine = if (hasFresh && frame != null) {
+            val fmtName = when (frame.format) {
+                UsbFrameCodec.CAM_FMT_JPEG -> "JPEG75"
+                UsbFrameCodec.CAM_FMT_NV21 -> "NV21"
+                UsbFrameCodec.CAM_FMT_RGB565 -> "RGB565"
+                else -> "RAW"
+            }
+            val mbps = (frame.throughputKBps * 8f) / 1000f
+            val mbSec = frame.throughputKBps / 1024f
+            "CAM $fmtName ${frame.width}x${frame.height} · ${"%.1f".format(frame.fps)}fps · ${"%.2f".format(mbSec)}MB/s (${"%.1f".format(mbps)}Mbps) · blit ${"%.1f".format(frame.decodeMs)}ms · ${frame.bytes / 1024}KB · $spdText"
+        } else {
+            "모드: CAM · $localEndpointHint · $spdText"
+        }
+        var metaSize = h * 0.032f
+        camMetaPaint.textSize = metaSize
+        val maxW = w * 0.94f
+        val measured = camMetaPaint.measureText(topLine)
+        if (measured > maxW && measured > 0f) {
+            metaSize *= (maxW / measured)
+            camMetaPaint.textSize = metaSize
+        }
+        camMetaPaint.textAlign = Paint.Align.CENTER
+        val baseY = barH * 0.5f - (camMetaPaint.descent() + camMetaPaint.ascent()) * 0.5f
+        canvas.drawText(topLine, w * 0.5f, baseY, camMetaPaint)
+        camMetaPaint.textAlign = Paint.Align.LEFT
+
+        if (!hasFresh || frame == null) {
+            hintPaint.textSize = h * 0.044f
+            canvas.drawText("카메라 스트림 대기 중 (Gen5W 관리자 → 카메라 검증에서 송신 시작)", w * 0.5f, h * 0.52f, hintPaint)
+            return
+        }
+
+        // Aspect-fit full camera viewport below the top bar
+        val availTop = barH + h * 0.02f
+        val availBot = if (controlsOverlayOpen) h * 0.78f else h * 0.96f
+        val availH = (availBot - availTop).coerceAtLeast(80f)
+        val availW = w * 0.94f
+        val srcAspect = frame.width.toFloat() / frame.height.toFloat().coerceAtLeast(1f)
+        var drawW = availW
+        var drawH = drawW / srcAspect
+        if (drawH > availH) {
+            drawH = availH
+            drawW = drawH * srcAspect
+        }
+        val left = (w - drawW) * 0.5f
+        val top = availTop + (availH - drawH) * 0.5f
+        rectA.set(left, top, left + drawW, top + drawH)
+        artPaint.colorFilter = null
+        artPaint.alpha = 255
+        canvas.drawBitmap(frame.bitmap, null, rectA, artPaint)
+        artBorderPaint.strokeWidth = maxOf(1.5f, density)
+        canvas.drawRect(rectA, artBorderPaint)
+    }
+
+    private fun dpPx(dp: Float): Float = dp * density
+
     private fun applyAlpha(color: Int, alpha: Int): Int {
         return (color and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
     }
 
     companion object {
         private const val STALE_TIMEOUT_MS = 3000L
+        private const val CAMERA_TIMEOUT_MS = 2500L
     }
 }

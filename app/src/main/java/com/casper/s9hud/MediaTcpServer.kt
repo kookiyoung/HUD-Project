@@ -23,7 +23,10 @@ import java.util.concurrent.Executors
 class MediaTcpServer(
     private val port: Int,
     private val artCache: AlbumArtCache,
-    private val onMedia: (MediaData) -> Unit
+    private val onMedia: (MediaData) -> Unit,
+    private val onChudTelemetry: ((TelemetryData, TelemetryStats) -> Unit)? = null,
+    private val onChudCameraFrame: ((CameraFrameData) -> Unit)? = null,
+    private val onChudStreamState: ((Boolean, String) -> Unit)? = null
 ) {
     @Volatile
     private var running = false
@@ -103,8 +106,28 @@ class MediaTcpServer(
         socket.use { s ->
             try {
                 s.soTimeout = CLIENT_TIMEOUT_MS
-                val input = BufferedInputStream(s.getInputStream())
-                val output = BufferedOutputStream(s.getOutputStream())
+                val input = BufferedInputStream(s.getInputStream(), 32 * 1024)
+                val output = BufferedOutputStream(s.getOutputStream(), 8 * 1024)
+
+                // Peek first 4 bytes: if ASCII "CHUD", handle persistent binary CHUD stream (debug/emulator bridge)
+                input.mark(8)
+                val magic = ByteArray(4)
+                var got = 0
+                while (got < 4) {
+                    val r = input.read(magic, got, 4 - got)
+                    if (r < 0) break
+                    got += r
+                }
+                input.reset()
+                if (got == 4 &&
+                    magic[0] == UsbFrameCodec.MAGIC_0 &&
+                    magic[1] == UsbFrameCodec.MAGIC_1 &&
+                    magic[2] == UsbFrameCodec.MAGIC_2 &&
+                    magic[3] == UsbFrameCodec.MAGIC_3
+                ) {
+                    handleChudTcpStream(s, input, output)
+                    return
+                }
 
                 val firstLine = readLineLimited(input, MAX_LINE_BYTES) ?: return
                 if (firstLine.isBlank()) return
@@ -117,6 +140,157 @@ class MediaTcpServer(
             } catch (e: Exception) {
                 Log.w(TAG, "Media client error: ${e.message}")
             }
+        }
+    }
+
+    private fun handleChudTcpStream(socket: Socket, input: BufferedInputStream, output: BufferedOutputStream) {
+        socket.soTimeout = 15000
+        onChudStreamState?.invoke(true, "CHUD 스트림 연결됨")
+        val seqFilter = SeqFilter()
+        var receivedCount = 0L
+        var parseErrors = 0L
+        var windowStartMs = SystemClock.elapsedRealtime()
+        var windowCount = 0
+        var currentHz = 0f
+
+        val rgb565Bmps = arrayOfNulls<android.graphics.Bitmap>(2)
+        var rgb565Slot = 0
+        val nv21Bmps = arrayOfNulls<android.graphics.Bitmap>(2)
+        var nv21Slot = 0
+        var nv21ArgbBuf: IntArray? = null
+        var camFpsStart = 0L
+        var camFpsCount = 0
+        var camFpsBytes = 0L
+        var camFps = 0f
+        var camKbps = 0f
+        val writeLock = Any()
+
+        try {
+            while (running && !socket.isClosed) {
+                val frame = UsbFrameCodec.readNextFrame(input) ?: break
+                val nowMs = SystemClock.elapsedRealtime()
+                when (frame.type) {
+                    UsbFrameCodec.TYPE_TELEMETRY -> {
+                        val json = String(frame.payload, StandardCharsets.UTF_8)
+                        val data = PacketParser.parseTelemetry(json, nowMs)
+                        if (data == null) {
+                            parseErrors++
+                            continue
+                        }
+                        if (!seqFilter.shouldAccept(data.seq, nowMs)) continue
+                        receivedCount++
+                        windowCount++
+                        val dt = nowMs - windowStartMs
+                        if (dt >= 1000L) {
+                            currentHz = windowCount * 1000f / dt
+                            windowCount = 0
+                            windowStartMs = nowMs
+                        }
+                        onChudTelemetry?.invoke(
+                            data,
+                            TelemetryStats(receivedCount, seqFilter.droppedCount, parseErrors, seqFilter.lastSeq, currentHz)
+                        )
+                    }
+                    UsbFrameCodec.TYPE_MEDIA -> {
+                        val json = String(frame.payload, StandardCharsets.UTF_8)
+                        val resp = processMediaJson(json)
+                        synchronized(writeLock) {
+                            UsbFrameCodec.writeJsonFrame(output, UsbFrameCodec.TYPE_MEDIA_ACK, resp)
+                        }
+                    }
+                    UsbFrameCodec.TYPE_CAMERA -> {
+                        val cam = UsbFrameCodec.decodeCameraPayload(frame.payload) ?: continue
+                        val t0 = SystemClock.elapsedRealtimeNanos()
+                        val bmp = when (cam.format) {
+                            UsbFrameCodec.CAM_FMT_RGB565 -> {
+                                val need = cam.width * cam.height * 2
+                                if (cam.dataLength < need) null else {
+                                    val slot = rgb565Slot
+                                    rgb565Slot = 1 - slot
+                                    var b = rgb565Bmps[slot]
+                                    if (b == null || b.isRecycled || b.width != cam.width || b.height != cam.height) {
+                                        b = android.graphics.Bitmap.createBitmap(cam.width, cam.height, android.graphics.Bitmap.Config.RGB_565)
+                                        rgb565Bmps[slot] = b
+                                    }
+                                    b.copyPixelsFromBuffer(java.nio.ByteBuffer.wrap(cam.data, cam.dataOffset, need))
+                                    b
+                                }
+                            }
+                            UsbFrameCodec.CAM_FMT_JPEG -> {
+                                android.graphics.BitmapFactory.decodeByteArray(cam.data, cam.dataOffset, cam.dataLength)
+                            }
+                            UsbFrameCodec.CAM_FMT_NV21 -> {
+                                val w = cam.width
+                                val h = cam.height
+                                val frameSize = w * h
+                                val need = frameSize + (frameSize / 2)
+                                if (cam.dataLength < need) null else {
+                                    var argb = nv21ArgbBuf
+                                    if (argb == null || argb.size != frameSize) {
+                                        argb = IntArray(frameSize)
+                                        nv21ArgbBuf = argb
+                                    }
+                                    val slot = nv21Slot
+                                    nv21Slot = 1 - slot
+                                    var b = nv21Bmps[slot]
+                                    if (b == null || b.isRecycled || b.width != w || b.height != h) {
+                                        b = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+                                        nv21Bmps[slot] = b
+                                    }
+                                    UsbAccessoryLink.nv21ToArgb(cam.data, cam.dataOffset, w, h, argb)
+                                    b.setPixels(argb, 0, w, 0, 0, w, h)
+                                    b
+                                }
+                            }
+                            else -> null
+                        }
+                        val blitMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
+                        if (bmp != null) {
+                            if (camFpsStart == 0L) camFpsStart = nowMs
+                            camFpsCount++
+                            camFpsBytes += cam.dataLength.toLong()
+                            val dt = nowMs - camFpsStart
+                            if (dt >= 500L) {
+                                camFps = camFpsCount * 1000f / dt
+                                camKbps = (camFpsBytes / 1024f) * (1000f / dt)
+                                camFpsCount = 0
+                                camFpsBytes = 0L
+                                camFpsStart = nowMs
+                            }
+                            onChudCameraFrame?.invoke(
+                                CameraFrameData(
+                                    seq = cam.seq,
+                                    format = cam.format,
+                                    width = bmp.width,
+                                    height = bmp.height,
+                                    bitmap = bmp,
+                                    decodeMs = blitMs,
+                                    fps = camFps,
+                                    bytes = cam.dataLength,
+                                    throughputKBps = camKbps,
+                                    receivedAtMs = nowMs
+                                )
+                            )
+                            val ack = JSONObject()
+                                .put("type", "cam_ack")
+                                .put("seq", cam.seq)
+                                .put("fmt", cam.format)
+                                .put("rx_bytes", cam.dataLength)
+                                .put("decode_ms", "%.2f".format(blitMs).toDouble())
+                                .put("fps", "%.1f".format(camFps).toDouble())
+                                .put("kbps", "%.1f".format(camKbps).toDouble())
+                                .put("sent_ms", cam.sentElapsedMs)
+                                .toString()
+                            synchronized(writeLock) {
+                                UsbFrameCodec.writeJsonFrame(output, UsbFrameCodec.TYPE_CAMERA_ACK, ack)
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            onChudStreamState?.invoke(false, "USB AOA 대기")
         }
     }
 
