@@ -11,7 +11,8 @@
 [CmdletBinding()]
 param(
     [string]$Serial,
-    [switch]$Restore
+    [switch]$Restore,
+    [bool]$KeepUsbPopups = $true
 )
 
 $ErrorActionPreference = 'Continue'
@@ -56,7 +57,6 @@ $NoisyDisablePackages = @(
 )
 
 $SuppressNotiPackages = @(
-    'com.android.settings',
     'com.google.android.setupwizard',
     'com.google.android.gms',
     'com.android.vending',
@@ -68,6 +68,9 @@ $SuppressNotiPackages = @(
     'com.samsung.android.lool',
     'com.topjohnwu.magisk'
 )
+if (-not $KeepUsbPopups) {
+    $SuppressNotiPackages = @('com.android.settings') + $SuppressNotiPackages
+}
 
 $target = Resolve-TargetSerial $Serial
 $suId = (& adb -s $target shell "su -c id 2>/dev/null" | Out-String).Trim()
@@ -114,15 +117,17 @@ if ($Restore) {
 
 Write-Host "=== Casper-S9-HUD: Silencing All Notifications on $target (root=$hasRoot) ===" -ForegroundColor Cyan
 
+$headsUpVal = if ($KeepUsbPopups) { '1' } else { '0' }
+$zenVal = if ($KeepUsbPopups) { '0' } else { '2' }
 $cmds = @(
-    'echo "[1/4] Disabling heads-up popups, DND interruptions, edge lighting, LED, AOD & UI sounds..."',
-    'settings put global heads_up_notifications_enabled 0',
-    'settings put global zen_mode 2',
+    "echo `"[1/4] Configuring popups (KeepUsbPopups=$KeepUsbPopups), edge lighting, LED, AOD & UI sounds...`"",
+    "settings put global heads_up_notifications_enabled $headsUpVal",
+    "settings put global zen_mode $zenVal",
     'settings put system edge_lighting 0',
     'settings put system notification_light_pulse 0',
     'settings put system aod_notifications 0',
-    'settings put secure lock_screen_show_notifications 0',
-    'settings put secure lock_screen_allow_private_notifications 0',
+    "settings put secure lock_screen_show_notifications $headsUpVal",
+    "settings put secure lock_screen_allow_private_notifications $headsUpVal",
     'settings put secure notification_badging 0',
     'settings put secure notification_bubbles 0',
     'settings put system sound_effects_enabled 0',
@@ -144,6 +149,11 @@ foreach ($pkg in $NoisyDisablePackages) {
 }
 
 $cmds += 'echo "[4/4] Suppressing POST_NOTIFICATION via appops for noisy packages..."'
+if ($KeepUsbPopups) {
+    $cmds += 'cmd appops set com.android.settings POST_NOTIFICATION allow 2>/dev/null || true'
+    $cmds += 'cmd appops set com.android.systemui POST_NOTIFICATION allow 2>/dev/null || true'
+    $cmds += 'cmd appops set android POST_NOTIFICATION allow 2>/dev/null || true'
+}
 foreach ($pkg in $SuppressNotiPackages) {
     $cmds += "cmd appops set $pkg POST_NOTIFICATION ignore 2>/dev/null || true"
 }

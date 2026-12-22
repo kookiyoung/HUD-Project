@@ -93,6 +93,10 @@ $TargetPackages = @(
     'com.nhn.android.search',
     'com.kakao.talk',
 
+    # Wired Android Auto / DriveLink (keep disabled on dedicated HUD phone)
+    'com.google.android.projection.gearhead',
+    'com.samsung.android.drivelink.stub',
+
     # Google & 3rd-party non-HUD apps
     'com.google.android.youtube',
     'com.google.android.apps.maps',
