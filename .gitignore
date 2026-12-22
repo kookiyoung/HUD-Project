@@ -21,4 +21,8 @@ __pycache__/
 Thumbs.db
 
 # Rooting tools, stock firmware, patched images, and device backups
-rooting/
+# (track only the custom casper-s9-autopower Magisk module source)
+rooting/*
+!rooting/packages/
+rooting/packages/*
+!rooting/packages/casper-s9-autopower/

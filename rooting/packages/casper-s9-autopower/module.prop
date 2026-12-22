@@ -1,0 +1,6 @@
+id=casper-s9-autopower
+name=Casper S9 AutoPower & HUD Launcher
+version=v1.1
+versionCode=110
+author=Casper-S9-HUD
+description=Auto-launch Casper-S9-HUD on boot/power and shut down after 60s without external power (ACC-aware via vbus_value).
