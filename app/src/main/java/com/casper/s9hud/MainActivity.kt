@@ -8,7 +8,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -25,8 +24,6 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
-import java.net.Inet4Address
-import java.net.NetworkInterface
 
 class MainActivity : Activity() {
     private lateinit var prefs: HudPrefs
@@ -41,10 +38,7 @@ class MainActivity : Activity() {
     private lateinit var brightnessBtn: Button
     private lateinit var statusText: TextView
 
-    private var mediaServer: MediaTcpServer? = null
     private var usbLink: UsbAccessoryLink? = null
-    private var chudTcpConnected = false
-    private var chudTcpDetail = ""
     private var thermalMonitor: ThermalPowerMonitor? = null
     private var ambientLightController: AmbientLightController? = null
 
@@ -222,7 +216,6 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         mainHandler.removeCallbacksAndMessages(null)
         unregisterPowerEvents()
-        mediaServer?.stop()
         usbLink?.stop()
         thermalMonitor?.stop()
         ambientLightController?.stop()
@@ -318,11 +311,8 @@ class MainActivity : Activity() {
     }
 
     private fun stopNetworkServices() {
-        mediaServer?.stop()
-        mediaServer = null
         usbLink?.stop()
         usbLink = null
-        chudTcpConnected = false
         hudView.updateCameraFrame(null)
     }
 
@@ -396,6 +386,9 @@ class MainActivity : Activity() {
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         startNetworkServices()
+        if (reason == "USB power connected") {
+            usbLink?.reopenIfManualEnabled()
+        }
         thermalMonitor?.setLowPowerMode(false)
         if (prefs.autoBrightnessEnabled) {
             ambientLightController?.start()
@@ -660,33 +653,6 @@ class MainActivity : Activity() {
             return "USB /dev/ttyGS0 연결 대기 중"
         }
         return "USB 수동 수신 OFF (하단 USB 버튼 ON)"
-    }
-
-    private fun getLocalIpv4(): String? {
-        try {
-            val ifaces = NetworkInterface.getNetworkInterfaces()
-            while (ifaces.hasMoreElements()) {
-                val iface = ifaces.nextElement()
-                if (!iface.isUp || iface.isLoopback) continue
-                val addrs = iface.inetAddresses
-                while (addrs.hasMoreElements()) {
-                    val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
-                        return addr.hostAddress
-                    }
-                }
-            }
-        } catch (_: Exception) {
-        }
-        return try {
-            @Suppress("DEPRECATION")
-            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val ipInt = wm?.connectionInfo?.ipAddress ?: 0
-            if (ipInt == 0) null
-            else "${ipInt and 0xff}.${ipInt shr 8 and 0xff}.${ipInt shr 16 and 0xff}.${ipInt shr 24 and 0xff}"
-        } catch (_: Exception) {
-            null
-        }
     }
 
     private fun dp(value: Int): Int =

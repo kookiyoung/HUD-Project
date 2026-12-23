@@ -58,6 +58,7 @@ class UsbAccessoryLink(
         private set
 
     private val lock = Any()
+    private val sessionGen = java.util.concurrent.atomic.AtomicInteger(0)
     private var readerThread: Thread? = null
     private var catProcess: java.lang.Process? = null
     private val seqFilter = SeqFilter()
@@ -93,6 +94,7 @@ class UsbAccessoryLink(
 
     fun setManualEnabled(enabled: Boolean) {
         if (manualEnabled == enabled) return
+        sessionGen.incrementAndGet()
         manualEnabled = enabled
         if (enabled) {
             rxCount = 0L
@@ -104,6 +106,17 @@ class UsbAccessoryLink(
         } else {
             stopReaderProcess("수동 OFF (대기 중)")
         }
+    }
+
+    /**
+     * Re-applies raw tty line discipline, drains stale bytes, and reopens /dev/ttyGS0
+     * after brief cable replug ONLY if the user has already manually enabled USB RX.
+     */
+    fun reopenIfManualEnabled() {
+        if (!started || !manualEnabled) return
+        sessionGen.incrementAndGet()
+        seqFilter.reset()
+        startReaderLoop()
     }
 
     private fun startReaderLoop() {
@@ -226,11 +239,13 @@ class UsbAccessoryLink(
      * NEVER touches adbd, ffs.adb, or persist.sys.usb.config.
      */
     private fun prepareTtyGs0ViaRoot(): Boolean {
-        val cmd = "pkill -f 'cat /dev/ttyGS0' 2>/dev/null || true; " +
+        val cmd = "pkill -f '[c]at /dev/ttyGS0' 2>/dev/null || true; " +
             "stop DR-daemon 2>/dev/null || true; " +
             "[ -e $TTY_DEVICE ] && " +
             "(if [ -x /data/adb/magisk/busybox ]; then " +
-            "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts; " +
+            "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts min 0 time 1 && " +
+            "/data/adb/magisk/busybox dd if=$TTY_DEVICE of=/dev/null bs=4096 count=4 2>/dev/null || true; " +
+            "/data/adb/magisk/busybox stty -F $TTY_DEVICE min 1 time 0; " +
             "else stty -F $TTY_DEVICE 0:0:cbd:a00:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0; fi) 2>/dev/null || true; " +
             "[ -r $TTY_DEVICE ]"
         var proc: java.lang.Process? = null
@@ -294,10 +309,14 @@ class UsbAccessoryLink(
                 proc.destroyForcibly()
             } catch (_: Throwable) {
             }
+            val killGen = sessionGen.get()
             Thread({
+                if (sessionGen.get() != killGen || manualEnabled) {
+                    return@Thread
+                }
                 var killer: java.lang.Process? = null
                 try {
-                    killer = ProcessBuilder("su", "-c", "pkill -f 'cat /dev/ttyGS0' 2>/dev/null || true")
+                    killer = ProcessBuilder("su", "-c", "pkill -f '[c]at /dev/ttyGS0' 2>/dev/null || true")
                         .redirectErrorStream(true)
                         .start()
                     killer.waitFor(1500L, TimeUnit.MILLISECONDS)
@@ -339,34 +358,5 @@ class UsbAccessoryLink(
     companion object {
         private const val TAG = "CasperHUD-USB"
         private const val TTY_DEVICE = "/dev/ttyGS0"
-
-        // Legacy helper kept untouched so unused MediaTcpServer compiles cleanly
-        fun nv21ToArgb(src: ByteArray, off: Int, w: Int, h: Int, argb: IntArray) {
-            val frameSize = w * h
-            var yp = 0
-            for (j in 0 until h) {
-                val uvRow = off + frameSize + (j shr 1) * w
-                var u = 0
-                var v = 0
-                for (i in 0 until w) {
-                    val y = (src[off + yp].toInt() and 0xFF) - 16
-                    val yClamped = if (y < 0) 0 else y
-                    if ((i and 1) == 0) {
-                        val uvIdx = uvRow + i
-                        v = (src[uvIdx].toInt() and 0xFF) - 128
-                        u = (src[uvIdx + 1].toInt() and 0xFF) - 128
-                    }
-                    val y1192 = 1192 * yClamped
-                    var r = y1192 + 1634 * v
-                    var g = y1192 - 833 * v - 400 * u
-                    var b = y1192 + 2066 * u
-                    r = r.coerceIn(0, 262143)
-                    g = g.coerceIn(0, 262143)
-                    b = b.coerceIn(0, 262143)
-                    argb[yp] = (0xFF shl 24) or ((r shl 6) and 0xFF0000) or ((g shr 2) and 0xFF00) or ((b shr 10) and 0xFF)
-                    yp++
-                }
-            }
-        }
     }
 }
