@@ -37,6 +37,7 @@ class MainActivity : Activity() {
     private lateinit var modeBtn: Button
     private lateinit var themeBtn: Button
     private lateinit var artBtn: Button
+    private lateinit var usbRxBtn: Button
     private lateinit var brightnessBtn: Button
     private lateinit var statusText: TextView
 
@@ -289,34 +290,7 @@ class MainActivity : Activity() {
     }
 
     private fun startNetworkServices() {
-        if (mediaServer == null) {
-            mediaServer = MediaTcpServer(
-                port = prefs.tcpPort,
-                artCache = artCache,
-                onMedia = { media ->
-                    hudView.updateMedia(media)
-                    Log.i(
-                        TAG,
-                        "Media updated: track=${media.trackId} title='${media.title}' cached=${media.fromCache} hasArt=${media.artwork != null}"
-                    )
-                },
-                onChudTelemetry = { data, stats ->
-                    lastStats = stats
-                    hudView.updateTelemetry(data, stats)
-                },
-                onChudCameraFrame = { camFrame ->
-                    hudView.updateCameraFrame(camFrame)
-                },
-                onChudStreamState = { connected, detail ->
-                    chudTcpConnected = connected
-                    chudTcpDetail = detail
-                    mainHandler.post {
-                        hudView.localEndpointHint = formatLocalEndpoint()
-                        updateStatusText()
-                    }
-                }
-            ).also { it.start() }
-        }
+        // Network sockets (TCP/UDP/RNDIS) intentionally disabled: pure unidirectional USB L2 only.
         if (usbLink == null) {
             usbLink = UsbAccessoryLink(
                 context = this,
@@ -494,6 +468,15 @@ class MainActivity : Activity() {
         }
         bar.addView(artBtn, chipLp())
 
+        usbRxBtn = makeChipButton("") {
+            val cur = usbLink?.isManualEnabled() == true
+            usbLink?.setManualEnabled(!cur)
+            updateButtonLabels()
+            updateStatusText()
+            scheduleHideControls(6000L)
+        }
+        bar.addView(usbRxBtn, chipLp())
+
         val dimDown = makeChipButton("밝기 -") {
             if (prefs.autoBrightnessEnabled) {
                 val base = getEffectiveBrightness()
@@ -614,6 +597,7 @@ class MainActivity : Activity() {
             HudPrefs.ART_MODE_FULL -> "아트: 원본"
             else -> "아트: 숨김"
         }
+        usbRxBtn.text = if (usbLink?.isManualEnabled() == true) "USB: ttyGS0" else "USB: OFF"
         val pct = (getEffectiveBrightness() * 100).toInt()
         brightnessBtn.text = if (prefs.autoBrightnessEnabled) "자동 $pct%" else "수동 $pct%"
     }
@@ -647,13 +631,15 @@ class MainActivity : Activity() {
             else if (it.isAvailable) "조도대기"
             else "센서없음"
         } ?: ""
+        val rx = usbLink?.rxCount ?: 0L
+        val crcErr = usbLink?.crcErrorCount ?: 0L
+        val hz = usbLink?.currentHz ?: stats?.hz ?: 0f
         val linkBadge = when {
-            usbState == UsbLinkState.CONNECTED -> "USB AOA 직결"
-            chudTcpConnected -> "CHUD 직결(검증)"
-            usbState == UsbLinkState.PERMISSION_REQUIRED -> "USB 권한대기"
-            else -> "USB AOA 대기"
+            usbState == UsbLinkState.CONNECTED -> "USB CDC-ACM (/dev/ttyGS0)"
+            usbLink?.isManualEnabled() == true -> "USB ttyGS0 대기"
+            else -> "USB 대기 (수동 ON 필요)"
         }
-        val line1 = "$linkBadge · ${"%.1f".format(stats?.hz ?: 0f)}Hz  seq:${stats?.lastSeq ?: -1}  drop:${stats?.droppedOutOfOrder ?: 0}"
+        val line1 = "$linkBadge · ${"%.1f".format(hz)}Hz  RX:$rx  CRCerr:$crcErr  seq:${stats?.lastSeq ?: -1}"
         val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용 (루팅 필요)" else ""
         val line2 = if (th != null) {
             "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"
@@ -668,15 +654,12 @@ class MainActivity : Activity() {
 
     private fun formatLocalEndpoint(): String {
         if (usbState == UsbLinkState.CONNECTED) {
-            return "USB AOA 직결 · 데이터 대기 중"
+            return "USB CDC-ACM 단방향 수신 (/dev/ttyGS0)"
         }
-        if (chudTcpConnected) {
-            return "CHUD 스트림 직결 · 데이터 대기 중"
+        if (usbLink?.isManualEnabled() == true) {
+            return "USB /dev/ttyGS0 연결 대기 중"
         }
-        if (usbState == UsbLinkState.PERMISSION_REQUIRED) {
-            return "USB 액세서리 권한 허용 필요"
-        }
-        return "USB AOA 연결 대기 중"
+        return "USB 수동 수신 OFF (하단 USB 버튼 ON)"
     }
 
     private fun getLocalIpv4(): String? {

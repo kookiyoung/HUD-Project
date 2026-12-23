@@ -1,36 +1,25 @@
 package com.casper.s9hud
 
-import android.app.PendingIntent
-import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.hardware.usb.UsbAccessory
-import android.hardware.usb.UsbManager
-import android.os.Build
-import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import org.json.JSONObject
 import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.FileInputStream
-import java.io.FileOutputStream
-import java.nio.ByteBuffer
-import java.nio.charset.StandardCharsets
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.TimeUnit
 
 /**
- * Direct USB AOA (Android Open Accessory) stream receiver for Galaxy S9 HUD.
- * - Keeps main phone Wireless Android Auto completely undisturbed (no Wi-Fi/tethering/BT).
- * - Matches exclusively manufacturer="CasperEV", model="CasperS9HUD".
- * - Reuses existing telemetry/media JSON payloads wrapped in CHUD binary framing.
- * - Decodes optional camera frames (JPEG / NV21 / RGB565) on a coalesced low-priority worker
- *   and sends timing ACKs back to Gen5W for real-car latency/CPU benchmarking.
+ * Unidirectional read-only CDC-ACM (/dev/ttyGS0) USB receiver for Rooted Galaxy S9 HUD.
+ *
+ * Safety guarantees:
+ * - Zero AOA (no UsbAccessory, no 18d1:2d00..2d05, never interferes with main-phone Wireless AA).
+ * - Zero network sockets (no TCP/UDP/RNDIS).
+ * - Manual-only activation: starts DISABLED on app launch and NEVER modifies USB ConfigFS
+ *   or persist.sys.usb.config. Only frees /dev/ttyGS0 from DR-daemon when the user manually
+ *   enables USB RX; ffs.adb remains 100% untouched and reboot restores stock state completely.
+ * - Strictly unidirectional: read-only `cat /dev/ttyGS0` with L2 CRC16-CCITT-FALSE validation
+ *   and zero ACK/TX writes back to Gen5W.
  */
 class UsbAccessoryLink(
     private val context: Context,
@@ -40,450 +29,294 @@ class UsbAccessoryLink(
     private val onCameraFrame: (CameraFrameData) -> Unit,
     private val onStateChanged: (UsbLinkState, String) -> Unit
 ) {
-    private val appCtx = context.applicationContext
-    private val usbManager = appCtx.getSystemService(Context.USB_SERVICE) as? UsbManager
-
     @Volatile
     private var started = false
+
+    @Volatile
+    private var manualEnabled = false
 
     @Volatile
     private var linkState: UsbLinkState = UsbLinkState.DISCONNECTED
 
     @Volatile
-    private var detailText: String = "대기 중"
+    private var detailText: String = "대기 중 (수동 ON 필요)"
 
-    private val openLock = Any()
-    private val writeLock = Any()
-    private var activeAccessory: UsbAccessory? = null
-    private var pfd: ParcelFileDescriptor? = null
-    private var outStream: BufferedOutputStream? = null
+    @Volatile
+    var rxCount: Long = 0L
+        private set
+
+    @Volatile
+    var crcErrorCount: Long = 0L
+        private set
+
+    @Volatile
+    var parseErrorCount: Long = 0L
+        private set
+
+    @Volatile
+    var currentHz: Float = 0f
+        private set
+
+    private val lock = Any()
     private var readerThread: Thread? = null
-    private var receiverRegistered = false
-
+    private var catProcess: java.lang.Process? = null
     private val seqFilter = SeqFilter()
     private val mediaExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "hud-usb-media").apply {
+        Thread(r, "hud-cdc-media").apply {
             isDaemon = true
             priority = Thread.NORM_PRIORITY - 1
         }
     }
 
-    private val pendingCameraRef = AtomicReference<UsbFrameCodec.CameraPayload?>(null)
-    private val cameraSignal = Object()
-    private var cameraThread: Thread? = null
-
-    // 2-slot ping-pong double buffers (zero tearing/flicker, zero per-frame allocation)
-    private val rgb565Bmps = arrayOfNulls<Bitmap>(2)
-    private var rgb565Slot = 0
-    private val nv21Bmps = arrayOfNulls<Bitmap>(2)
-    private var nv21Slot = 0
-    private var nv21ArgbBuf: IntArray? = null
-    private var camFpsWindowStart = 0L
-    private var camFpsFrames = 0
-    private var camFpsBytes = 0L
-    private var camCurrentFps = 0f
-    private var camThroughputKBps = 0f
-
-    private val usbReceiver = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context?, intent: Intent?) {
-            if (intent == null) return
-            when (intent.action) {
-                ACTION_USB_PERMISSION -> {
-                    val granted = intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)
-                    val acc = extractAccessory(intent)
-                    if (granted && acc != null && matchesCasperHud(acc)) {
-                        openAccessory(acc)
-                    } else if (!granted) {
-                        updateState(UsbLinkState.PERMISSION_REQUIRED, "USB 권한 거부됨")
-                    }
-                }
-                UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
-                    val acc = extractAccessory(intent)
-                    if (acc != null && matchesCasperHud(acc)) {
-                        tryAttachAccessory(acc)
-                    }
-                }
-                UsbManager.ACTION_USB_ACCESSORY_DETACHED -> {
-                    val acc = extractAccessory(intent)
-                    if (acc == null || acc == activeAccessory) {
-                        closeAccessory("USB 분리됨")
-                    }
-                }
-            }
-        }
-    }
-
     fun getState(): UsbLinkState = linkState
     fun getDetail(): String = detailText
+    fun isManualEnabled(): Boolean = manualEnabled
 
     fun start() {
-        if (started) return
         started = true
-        registerReceiver()
-        startCameraWorker()
-        scanExistingAccessories()
+        // Manual-only: do NOT auto-enable /dev/ttyGS0 or mutate USB state on startup
+        if (!manualEnabled) {
+            updateState(UsbLinkState.DISCONNECTED, "대기 중 (수동 ON 필요)")
+        }
     }
 
     fun stop() {
         started = false
-        unregisterReceiver()
-        closeAccessory("중지됨")
-        synchronized(cameraSignal) {
-            cameraSignal.notifyAll()
-        }
-        cameraThread?.interrupt()
-        cameraThread = null
+        manualEnabled = false
+        stopReaderProcess("중지됨")
         mediaExecutor.shutdownNow()
     }
 
-    fun handleIntent(intent: Intent?) {
-        if (intent == null || !started) return
-        if (UsbManager.ACTION_USB_ACCESSORY_ATTACHED == intent.action) {
-            val acc = extractAccessory(intent)
-            if (acc != null && matchesCasperHud(acc)) {
-                tryAttachAccessory(acc)
-                return
-            }
-        }
-        scanExistingAccessories()
-    }
+    // Legacy compatibility no-ops (AOA removed)
+    fun handleIntent(@Suppress("UNUSED_PARAMETER") intent: Intent?) {}
+    fun scanExistingAccessories() {}
 
-    fun scanExistingAccessories() {
-        val mgr = usbManager ?: return
-        if (activeAccessory != null && pfd != null) return
-        val list = try {
-            mgr.accessoryList
-        } catch (_: Throwable) {
-            null
-        } ?: return
-        val match = list.firstOrNull { matchesCasperHud(it) } ?: return
-        tryAttachAccessory(match)
-    }
-
-    private fun tryAttachAccessory(acc: UsbAccessory) {
-        val mgr = usbManager ?: return
-        if (mgr.hasPermission(acc)) {
-            openAccessory(acc)
-        } else {
-            updateState(UsbLinkState.PERMISSION_REQUIRED, "USB 액세서리 권한 요청 중")
-            try {
-                val flags = if (Build.VERSION.SDK_INT >= 31) {
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
-                } else {
-                    PendingIntent.FLAG_UPDATE_CURRENT
-                }
-                val permIntent = Intent(ACTION_USB_PERMISSION).setPackage(appCtx.packageName)
-                val pi = PendingIntent.getBroadcast(appCtx, 0, permIntent, flags)
-                mgr.requestPermission(acc, pi)
-            } catch (e: Throwable) {
-                Log.w(TAG, "USB accessory requestPermission failed: ${e.message}")
-            }
-        }
-    }
-
-    private fun openAccessory(acc: UsbAccessory) {
-        val mgr = usbManager ?: return
-        synchronized(openLock) {
-            if (pfd != null && activeAccessory == acc) return
-            closeAccessoryLocked(null)
-            val opened = try {
-                mgr.openAccessory(acc)
-            } catch (e: Throwable) {
-                Log.w(TAG, "openAccessory failed: ${e.message}")
-                null
-            }
-            if (opened == null) {
-                updateState(UsbLinkState.DISCONNECTED, "액세서리 열기 실패")
-                return
-            }
-            activeAccessory = acc
-            pfd = opened
-            val fd = opened.fileDescriptor
-            val input = BufferedInputStream(FileInputStream(fd), 32 * 1024)
-            outStream = BufferedOutputStream(FileOutputStream(fd), 8 * 1024)
+    fun setManualEnabled(enabled: Boolean) {
+        if (manualEnabled == enabled) return
+        manualEnabled = enabled
+        if (enabled) {
+            rxCount = 0L
+            crcErrorCount = 0L
+            parseErrorCount = 0L
+            currentHz = 0f
             seqFilter.reset()
-            updateState(UsbLinkState.CONNECTED, "USB AOA 직결 (${acc.model})")
-            readerThread = Thread({
+            startReaderLoop()
+        } else {
+            stopReaderProcess("수동 OFF (대기 중)")
+        }
+    }
+
+    private fun startReaderLoop() {
+        synchronized(lock) {
+            stopReaderProcessLocked(null)
+            updateState(UsbLinkState.DISCONNECTED, "ttyGS0 준비 중...")
+            val t = Thread({
                 Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY)
-                runReadLoop(input)
-            }, "hud-usb-aoa-rx").apply {
+                runCdcReadLoop()
+            }, "hud-cdc-ttygs0-rx").apply {
                 isDaemon = true
-                start()
+            }
+            readerThread = t
+            t.start()
+        }
+    }
+
+    private fun runCdcReadLoop() {
+        var preparedOnce = false
+        while (started && manualEnabled) {
+            if (!preparedOnce) {
+                val prepOk = prepareTtyGs0ViaRoot()
+                if (!prepOk) {
+                    updateState(UsbLinkState.DISCONNECTED, "ttyGS0 준비 실패 (루트/권한 확인)")
+                    if (!sleepQuiet(1500L)) break
+                    continue
+                }
+                preparedOnce = true
+            }
+
+            var proc: java.lang.Process? = null
+            try {
+                // Strictly read-only stream from /dev/ttyGS0 (zero writes, works under SELinux Enforcing)
+                proc = ProcessBuilder("su", "-c", "exec cat $TTY_DEVICE")
+                    .redirectErrorStream(false)
+                    .start()
+                synchronized(lock) {
+                    if (!started || !manualEnabled) {
+                        proc.destroy()
+                        return
+                    }
+                    catProcess = proc
+                }
+
+                updateState(UsbLinkState.CONNECTED, "CDC-ACM 읽기 전용 ($TTY_DEVICE)")
+                val input = BufferedInputStream(proc.inputStream, 16 * 1024)
+                val reader = UsbFrameCodec.L2FrameReader(input)
+
+                var windowStartMs = SystemClock.elapsedRealtime()
+                var windowCount = 0
+
+                while (started && manualEnabled) {
+                    val frame = reader.nextFrame() ?: break
+                    crcErrorCount = reader.crcErrorCount
+                    val nowMs = SystemClock.elapsedRealtime()
+                    when (frame.type) {
+                        UsbFrameCodec.TYPE_HUD_JSON -> {
+                            val json = String(frame.payload, Charsets.UTF_8)
+                            val data = PacketParser.parseTelemetry(json, nowMs)
+                            if (data == null) {
+                                parseErrorCount++
+                                continue
+                            }
+                            if (!seqFilter.shouldAccept(data.seq, nowMs)) {
+                                continue
+                            }
+                            rxCount++
+                            windowCount++
+                            val elapsed = nowMs - windowStartMs
+                            if (elapsed >= 1000L) {
+                                currentHz = windowCount * 1000f / elapsed
+                                windowCount = 0
+                                windowStartMs = nowMs
+                            }
+                            onTelemetry(
+                                data,
+                                TelemetryStats(
+                                    receivedCount = rxCount,
+                                    droppedOutOfOrder = seqFilter.droppedCount,
+                                    parseErrors = parseErrorCount + crcErrorCount,
+                                    lastSeq = seqFilter.lastSeq,
+                                    hz = currentHz
+                                )
+                            )
+                        }
+                        UsbFrameCodec.TYPE_MEDIA_JSON -> {
+                            val json = String(frame.payload, Charsets.UTF_8)
+                            mediaExecutor.execute { handleMediaJson(json) }
+                        }
+                    }
+                    crcErrorCount = reader.crcErrorCount
+                }
+                crcErrorCount = reader.crcErrorCount
+            } catch (e: Throwable) {
+                if (started && manualEnabled) {
+                    Log.w(TAG, "CDC-ACM read loop error: ${e.message}")
+                }
+            } finally {
+                try {
+                    proc?.destroy()
+                } catch (_: Throwable) {
+                }
+                synchronized(lock) {
+                    if (catProcess === proc) {
+                        catProcess = null
+                    }
+                }
+            }
+
+            if (started && manualEnabled) {
+                updateState(UsbLinkState.DISCONNECTED, "ttyGS0 재오픈 대기 (1초)")
+                preparedOnce = false
+                if (!sleepQuiet(1000L)) break
             }
         }
     }
 
-    private fun runReadLoop(input: BufferedInputStream) {
-        var receivedCount = 0L
-        var parseErrors = 0L
-        var windowStartMs = SystemClock.elapsedRealtime()
-        var windowCount = 0
-        var currentHz = 0f
-
-        try {
-            while (started && pfd != null) {
-                val frame = UsbFrameCodec.readNextFrame(input) ?: break
-                val nowMs = SystemClock.elapsedRealtime()
-                when (frame.type) {
-                    UsbFrameCodec.TYPE_TELEMETRY -> {
-                        val json = String(frame.payload, StandardCharsets.UTF_8)
-                        val data = PacketParser.parseTelemetry(json, nowMs)
-                        if (data == null) {
-                            parseErrors++
-                            continue
-                        }
-                        if (!seqFilter.shouldAccept(data.seq, nowMs)) {
-                            continue
-                        }
-                        receivedCount++
-                        windowCount++
-                        val elapsed = nowMs - windowStartMs
-                        if (elapsed >= 1000L) {
-                            currentHz = windowCount * 1000f / elapsed
-                            windowCount = 0
-                            windowStartMs = nowMs
-                        }
-                        onTelemetry(
-                            data,
-                            TelemetryStats(
-                                receivedCount = receivedCount,
-                                droppedOutOfOrder = seqFilter.droppedCount,
-                                parseErrors = parseErrors,
-                                lastSeq = seqFilter.lastSeq,
-                                hz = currentHz
-                            )
-                        )
-                    }
-                    UsbFrameCodec.TYPE_MEDIA -> {
-                        val json = String(frame.payload, StandardCharsets.UTF_8)
-                        mediaExecutor.execute { handleMediaJson(json) }
-                    }
-                    UsbFrameCodec.TYPE_CAMERA -> {
-                        val cam = UsbFrameCodec.decodeCameraPayload(frame.payload)
-                        if (cam != null) {
-                            // Latest-frame coalescing: drop older unread camera frame immediately
-                            pendingCameraRef.set(cam)
-                            synchronized(cameraSignal) {
-                                cameraSignal.notifyAll()
-                            }
-                        }
-                    }
-                }
+    /**
+     * Frees /dev/ttyGS0 from Samsung DR-daemon (ddexe) and configures raw line discipline.
+     * NEVER touches adbd, ffs.adb, or persist.sys.usb.config.
+     */
+    private fun prepareTtyGs0ViaRoot(): Boolean {
+        val cmd = "pkill -f 'cat /dev/ttyGS0' 2>/dev/null || true; " +
+            "stop DR-daemon 2>/dev/null || true; " +
+            "[ -e $TTY_DEVICE ] && " +
+            "(if [ -x /data/adb/magisk/busybox ]; then " +
+            "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts; " +
+            "else stty -F $TTY_DEVICE 0:0:cbd:a00:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0; fi) 2>/dev/null || true; " +
+            "[ -r $TTY_DEVICE ]"
+        var proc: java.lang.Process? = null
+        return try {
+            proc = ProcessBuilder("su", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            val finished = proc.waitFor(3000L, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                false
+            } else {
+                proc.exitValue() == 0
             }
         } catch (e: Throwable) {
-            if (started) {
-                Log.w(TAG, "USB AOA read loop ended: ${e.message}")
-            }
+            Log.w(TAG, "prepareTtyGs0ViaRoot failed: ${e.message}")
+            false
         } finally {
-            closeAccessory("USB 스트림 종료")
+            try {
+                proc?.destroy()
+            } catch (_: Throwable) {
+            }
         }
     }
 
     private fun handleMediaJson(jsonText: String) {
-        val parsed = PacketParser.parseMedia(jsonText)
-        val respJson = if (parsed == null) {
-            """{"ok":false,"error":"invalid_media_json"}"""
+        val parsed = PacketParser.parseMedia(jsonText) ?: return
+        val artwork = if (parsed.artBase64 != null) {
+            artCache.decodeAndPut(parsed.trackId, parsed.artBase64)
         } else {
-            val artwork = if (parsed.artBase64 != null) {
-                artCache.decodeAndPut(parsed.trackId, parsed.artBase64)
-            } else {
-                artCache.get(parsed.trackId)
-            }
-            val fromCache = parsed.artBase64 == null && artwork != null
-            val artCached = artwork != null
-            onMedia(
-                MediaData(
-                    trackId = parsed.trackId,
-                    title = parsed.title,
-                    artist = parsed.artist,
-                    artwork = artwork,
-                    fromCache = fromCache,
-                    updatedAtMs = SystemClock.elapsedRealtime()
-                )
+            artCache.get(parsed.trackId)
+        }
+        val fromCache = parsed.artBase64 == null && artwork != null
+        onMedia(
+            MediaData(
+                trackId = parsed.trackId,
+                title = parsed.title,
+                artist = parsed.artist,
+                artwork = artwork,
+                fromCache = fromCache,
+                updatedAtMs = SystemClock.elapsedRealtime()
             )
-            JSONObject()
-                .put("ok", true)
-                .put("track_id", parsed.trackId)
-                .put("art_cached", artCached)
-                .put("from_cache", fromCache)
-                .put("need_art", !artCached)
-                .toString()
-        }
-        sendAckFrame(UsbFrameCodec.TYPE_MEDIA_ACK, respJson)
+        )
     }
 
-    private fun startCameraWorker() {
-        cameraThread = Thread({
-            while (started) {
-                val job = pendingCameraRef.getAndSet(null)
-                if (job == null) {
-                    var shouldExit = false
-                    synchronized(cameraSignal) {
-                        if (!started) {
-                            shouldExit = true
-                        } else if (pendingCameraRef.get() == null) {
-                            try {
-                                cameraSignal.wait(2000L)
-                            } catch (_: InterruptedException) {
-                                shouldExit = true
-                            }
-                        }
-                    }
-                    if (shouldExit) break
-                    continue
-                }
-                decodeAndDispatchCamera(job)
-            }
-        }, "hud-usb-cam-decode").apply {
-            isDaemon = true
-            priority = Thread.NORM_PRIORITY - 2
-            start()
+    private fun stopReaderProcess(reason: String) {
+        synchronized(lock) {
+            stopReaderProcessLocked(reason)
         }
     }
 
-    private fun decodeAndDispatchCamera(cam: UsbFrameCodec.CameraPayload) {
-        val t0 = SystemClock.elapsedRealtimeNanos()
-        val bmp = when (cam.format) {
-            UsbFrameCodec.CAM_FMT_JPEG -> decodeJpeg(cam)
-            UsbFrameCodec.CAM_FMT_RGB565 -> decodeRgb565(cam)
-            UsbFrameCodec.CAM_FMT_NV21 -> decodeNv21(cam)
-            else -> null
-        }
-        val decodeMs = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000f
-        if (bmp != null) {
-            val nowMs = SystemClock.elapsedRealtime()
-            if (camFpsWindowStart == 0L) {
-                camFpsWindowStart = nowMs
-            }
-            camFpsFrames++
-            camFpsBytes += cam.dataLength.toLong()
-            val dt = nowMs - camFpsWindowStart
-            if (dt >= 500L) {
-                camCurrentFps = camFpsFrames * 1000f / dt
-                camThroughputKBps = (camFpsBytes / 1024f) * (1000f / dt)
-                camFpsFrames = 0
-                camFpsBytes = 0L
-                camFpsWindowStart = nowMs
-            }
-            onCameraFrame(
-                CameraFrameData(
-                    seq = cam.seq,
-                    format = cam.format,
-                    width = bmp.width,
-                    height = bmp.height,
-                    bitmap = bmp,
-                    decodeMs = decodeMs,
-                    fps = camCurrentFps,
-                    bytes = cam.dataLength,
-                    throughputKBps = camThroughputKBps,
-                    receivedAtMs = nowMs
-                )
-            )
-            val ack = JSONObject()
-                .put("type", "cam_ack")
-                .put("seq", cam.seq)
-                .put("fmt", cam.format)
-                .put("rx_bytes", cam.dataLength)
-                .put("decode_ms", "%.2f".format(decodeMs).toDouble())
-                .put("fps", "%.1f".format(camCurrentFps).toDouble())
-                .put("kbps", "%.1f".format(camThroughputKBps).toDouble())
-                .put("sent_ms", cam.sentElapsedMs)
-                .toString()
-            sendAckFrame(UsbFrameCodec.TYPE_CAMERA_ACK, ack)
-        }
-    }
-
-    private fun decodeJpeg(cam: UsbFrameCodec.CameraPayload): Bitmap? {
-        return try {
-            val opts = BitmapFactory.Options().apply {
-                inPreferredConfig = Bitmap.Config.RGB_565
-            }
-            BitmapFactory.decodeByteArray(cam.data, cam.dataOffset, cam.dataLength, opts)
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun decodeRgb565(cam: UsbFrameCodec.CameraPayload): Bitmap? {
-        val needed = cam.width * cam.height * 2
-        if (cam.dataLength < needed) return null
-        return try {
-            // Ping-pong double buffer: write back slot while HudView renders front slot
-            val slot = rgb565Slot
-            rgb565Slot = 1 - slot
-            var bmp = rgb565Bmps[slot]
-            if (bmp == null || bmp.isRecycled || bmp.width != cam.width || bmp.height != cam.height) {
-                bmp = Bitmap.createBitmap(cam.width, cam.height, Bitmap.Config.RGB_565)
-                rgb565Bmps[slot] = bmp
-            }
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(cam.data, cam.dataOffset, needed))
-            bmp
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun decodeNv21(cam: UsbFrameCodec.CameraPayload): Bitmap? {
-        val w = cam.width
-        val h = cam.height
-        val frameSize = w * h
-        val needed = frameSize + (frameSize / 2)
-        if (cam.dataLength < needed) return null
-        return try {
-            var argb = nv21ArgbBuf
-            if (argb == null || argb.size != frameSize) {
-                argb = IntArray(frameSize)
-                nv21ArgbBuf = argb
-            }
-            nv21ToArgb(cam.data, cam.dataOffset, w, h, argb)
-            val slot = nv21Slot
-            nv21Slot = 1 - slot
-            var bmp = nv21Bmps[slot]
-            if (bmp == null || bmp.isRecycled || bmp.width != w || bmp.height != h) {
-                bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                nv21Bmps[slot] = bmp
-            }
-            bmp.setPixels(argb, 0, w, 0, 0, w, h)
-            bmp
-        } catch (_: Throwable) {
-            null
-        }
-    }
-
-    private fun sendAckFrame(type: Byte, json: String) {
-        synchronized(writeLock) {
-            val os = outStream ?: return
+    private fun stopReaderProcessLocked(reason: String?) {
+        val proc = catProcess
+        catProcess = null
+        if (proc != null) {
             try {
-                UsbFrameCodec.writeJsonFrame(os, type, json)
-            } catch (e: Throwable) {
-                Log.w(TAG, "USB ACK write failed: ${e.message}")
-            }
-        }
-    }
-
-    private fun closeAccessory(reason: String) {
-        synchronized(openLock) {
-            closeAccessoryLocked(reason)
-        }
-    }
-
-    private fun closeAccessoryLocked(reason: String?) {
-        synchronized(writeLock) {
-            try {
-                outStream?.close()
+                proc.destroy()
             } catch (_: Throwable) {
             }
-            outStream = null
+            try {
+                proc.destroyForcibly()
+            } catch (_: Throwable) {
+            }
+            Thread({
+                var killer: java.lang.Process? = null
+                try {
+                    killer = ProcessBuilder("su", "-c", "pkill -f 'cat /dev/ttyGS0' 2>/dev/null || true")
+                        .redirectErrorStream(true)
+                        .start()
+                    killer.waitFor(1500L, TimeUnit.MILLISECONDS)
+                } catch (_: Throwable) {
+                } finally {
+                    try {
+                        killer?.destroy()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }, "hud-cdc-cleanup").apply {
+                isDaemon = true
+                start()
+            }
         }
-        try {
-            pfd?.close()
-        } catch (_: Throwable) {
-        }
-        pfd = null
-        activeAccessory = null
         readerThread?.interrupt()
         readerThread = null
         if (reason != null) {
+            currentHz = 0f
             updateState(UsbLinkState.DISCONNECTED, reason)
         }
     }
@@ -494,51 +327,20 @@ class UsbAccessoryLink(
         onStateChanged(state, detail)
     }
 
-    private fun registerReceiver() {
-        if (receiverRegistered) return
-        val filter = IntentFilter().apply {
-            addAction(ACTION_USB_PERMISSION)
-            addAction(UsbManager.ACTION_USB_ACCESSORY_ATTACHED)
-            addAction(UsbManager.ACTION_USB_ACCESSORY_DETACHED)
-        }
-        if (Build.VERSION.SDK_INT >= 33) {
-            appCtx.registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
-        } else {
-            appCtx.registerReceiver(usbReceiver, filter)
-        }
-        receiverRegistered = true
-    }
-
-    private fun unregisterReceiver() {
-        if (!receiverRegistered) return
-        try {
-            appCtx.unregisterReceiver(usbReceiver)
-        } catch (_: Throwable) {
-        }
-        receiverRegistered = false
-    }
-
-    @Suppress("DEPRECATION")
-    private fun extractAccessory(intent: Intent): UsbAccessory? {
-        return if (Build.VERSION.SDK_INT >= 33) {
-            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory::class.java)
-        } else {
-            intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY)
+    private fun sleepQuiet(ms: Long): Boolean {
+        return try {
+            Thread.sleep(ms)
+            true
+        } catch (_: InterruptedException) {
+            false
         }
     }
 
     companion object {
         private const val TAG = "CasperHUD-USB"
-        const val ACTION_USB_PERMISSION = "com.casper.s9hud.USB_ACCESSORY_PERMISSION"
-        const val AOA_MANUFACTURER = "CasperEV"
-        const val AOA_MODEL = "CasperS9HUD"
+        private const val TTY_DEVICE = "/dev/ttyGS0"
 
-        fun matchesCasperHud(acc: UsbAccessory?): Boolean {
-            if (acc == null) return false
-            return AOA_MANUFACTURER.equals(acc.manufacturer, ignoreCase = true) &&
-                AOA_MODEL.equals(acc.model, ignoreCase = true)
-        }
-
+        // Legacy helper kept untouched so unused MediaTcpServer compiles cleanly
         fun nv21ToArgb(src: ByteArray, off: Int, w: Int, h: Int, argb: IntArray) {
             val frameSize = w * h
             var yp = 0
