@@ -107,6 +107,16 @@ object UsbFrameCodec {
         var droppedGarbageBytes: Long = 0L
             private set
 
+        @Volatile
+        var rawBytesRead: Long = 0L
+            private set
+
+        @Volatile
+        var syncMatchCount: Long = 0L
+            private set
+
+        private var syncCountedForCurrentHead = false
+
         fun nextFrame(): Frame? {
             while (true) {
                 val parsed = tryParseFromAccum()
@@ -124,8 +134,13 @@ object UsbFrameCodec {
             while (accumLen - accumPos >= 2) {
                 if (accum[accumPos] != L2_SYNC_0 || accum[accumPos + 1] != L2_SYNC_1) {
                     accumPos++
+                    syncCountedForCurrentHead = false
                     droppedGarbageBytes++
                     continue
+                }
+                if (!syncCountedForCurrentHead) {
+                    syncMatchCount++
+                    syncCountedForCurrentHead = true
                 }
                 val available = accumLen - accumPos
                 if (available < L2_HEADER_SIZE) {
@@ -145,6 +160,7 @@ object UsbFrameCodec {
                 if (maxLen == 0 || len <= 0 || len > maxLen) {
                     crcErrorCount++
                     accumPos += 1
+                    syncCountedForCurrentHead = false
                     continue
                 }
 
@@ -163,12 +179,14 @@ object UsbFrameCodec {
                     // Drop corrupted frame silently (no ACK/retransmit) and rescan from byte after 0xAA
                     crcErrorCount++
                     accumPos += 1
+                    syncCountedForCurrentHead = false
                     continue
                 }
 
                 val payload = ByteArray(len)
                 System.arraycopy(accum, accumPos + L2_HEADER_SIZE, payload, 0, len)
                 accumPos += totalLen
+                syncCountedForCurrentHead = false
                 if (accumPos == accumLen) {
                     accumPos = 0
                     accumLen = 0
@@ -191,6 +209,7 @@ object UsbFrameCodec {
                 return false
             }
             if (n <= 0) return false
+            rawBytesRead += n.toLong()
             ensureCapacity(accumLen + n)
             System.arraycopy(readBuf, 0, accum, accumLen, n)
             accumLen += n

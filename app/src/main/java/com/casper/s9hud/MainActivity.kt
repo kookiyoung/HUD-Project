@@ -24,19 +24,33 @@ import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
     private lateinit var prefs: HudPrefs
     private lateinit var hudView: HudView
     private lateinit var artCache: AlbumArtCache
+    private lateinit var gadgetBanner: TextView
     private lateinit var controlBar: LinearLayout
     private lateinit var mirrorBtn: Button
     private lateinit var modeBtn: Button
     private lateinit var themeBtn: Button
     private lateinit var artBtn: Button
+    private lateinit var gadgetBtn: Button
     private lateinit var usbRxBtn: Button
     private lateinit var brightnessBtn: Button
     private lateinit var statusText: TextView
+
+    private val gadgetExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var currentGadget: UsbAccessoryLink.GadgetIdentity =
+        UsbAccessoryLink.GadgetIdentity("조회중", "", "", "...", "", "", "", "", "", "")
+    private var gadgetSwitchBusy = false
+    private var lastPureAcmAttemptFailed = false
+    private var skipAutoAcm = false
+    private var userRestoredStockInSession = false
+    private var statusTickCount = 0
 
     private var usbLink: UsbAccessoryLink? = null
     private var thermalMonitor: ThermalPowerMonitor? = null
@@ -57,6 +71,10 @@ class MainActivity : Activity() {
 
     private val statusRefreshRunnable = object : Runnable {
         override fun run() {
+            statusTickCount++
+            if (statusTickCount % 5 == 0) {
+                refreshGadgetIdentityAsync()
+            }
             updateStatusText()
             hudView.localEndpointHint = formatLocalEndpoint()
             hudView.postInvalidateOnAnimation()
@@ -121,6 +139,27 @@ class MainActivity : Activity() {
             )
         )
 
+        gadgetBanner = TextView(this).apply {
+            setTextColor(Color.rgb(251, 191, 36))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f)
+            typeface = android.graphics.Typeface.MONOSPACE
+            setPadding(dp(10), dp(3), dp(10), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#B8111318"))
+                setStroke(dp(1), 0x33FFFFFF)
+                cornerRadius = dp(8).toFloat()
+            }
+            text = "USB ID: 조회 중..."
+        }
+        val bannerLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            topMargin = dp(6)
+        }
+        root.addView(gadgetBanner, bannerLp)
+
         controlBar = buildControlBar()
         val barLp = FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT,
@@ -136,20 +175,28 @@ class MainActivity : Activity() {
         hideSystemBars()
         updateButtonLabels()
         updateStatusText()
+        refreshGadgetIdentityAsync()
         hudView.controlsOverlayOpen = true
         scheduleHideControls(5000L)
 
+        skipAutoAcm = intent?.getBooleanExtra("skip_auto_acm", false) == true
         startServices()
         usbLink?.handleIntent(intent)
         registerPowerEvents()
         if (intent?.getStringExtra(PowerConnectionReceiver.EXTRA_POWER_EVENT) == PowerConnectionReceiver.EVENT_CONNECTED) {
             handlePowerConnected()
         }
+        if (!skipAutoAcm) {
+            ensureDefaultAcmAndRxOnStart()
+        }
         mainHandler.postDelayed(statusRefreshRunnable, 1000L)
     }
 
     override fun onNewIntent(intent: Intent?) {
         super.onNewIntent(intent)
+        if (intent?.hasExtra("skip_auto_acm") == true) {
+            skipAutoAcm = intent.getBooleanExtra("skip_auto_acm", false)
+        }
         val event = intent?.getStringExtra(PowerConnectionReceiver.EXTRA_POWER_EVENT)
         if (event == PowerConnectionReceiver.EVENT_CONNECTED) {
             handlePowerConnected()
@@ -219,11 +266,12 @@ class MainActivity : Activity() {
         usbLink?.stop()
         thermalMonitor?.stop()
         ambientLightController?.stop()
+        gadgetExecutor.shutdownNow()
         super.onDestroy()
     }
 
     private fun configureWindow() {
-        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
+        requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
             setShowWhenLocked(true)
@@ -385,9 +433,14 @@ class MainActivity : Activity() {
         }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        gadgetBanner.visibility = View.VISIBLE
         startNetworkServices()
         if (reason == "USB power connected") {
-            usbLink?.reopenIfManualEnabled()
+            if (!skipAutoAcm && !userRestoredStockInSession && !currentGadget.isPureAcmHud()) {
+                ensureDefaultAcmAndRxOnStart()
+            } else {
+                usbLink?.reopenIfManualEnabled()
+            }
         }
         thermalMonitor?.setLowPowerMode(false)
         if (prefs.autoBrightnessEnabled) {
@@ -404,6 +457,7 @@ class MainActivity : Activity() {
     private fun enterLowPowerSleep() {
         hudView.unplugCountdownSec = 0
         hudView.blankedForSleep = true
+        gadgetBanner.visibility = View.GONE
         ambientLightController?.stop()
         mainHandler.removeCallbacks(statusRefreshRunnable)
         thermalMonitor?.setLowPowerMode(true)
@@ -460,6 +514,58 @@ class MainActivity : Activity() {
             scheduleHideControls(5000L)
         }
         bar.addView(artBtn, chipLp())
+
+        gadgetBtn = makeChipButton("") {
+            if (gadgetSwitchBusy) return@makeChipButton
+            val toPureAcm = !currentGadget.isPureAcmHud()
+            userRestoredStockInSession = !toPureAcm
+            gadgetSwitchBusy = true
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+            gadgetExecutor.execute {
+                var ok = false
+                var id = currentGadget
+                var errMsg: String? = null
+                try {
+                    val res = if (toPureAcm) {
+                        UsbAccessoryLink.switchToPureAcmGadgetViaRoot()
+                    } else {
+                        UsbAccessoryLink.restoreStockGadgetViaRoot()
+                    }
+                    ok = res.first
+                    id = res.second
+                    currentGadget = id
+                } catch (t: Throwable) {
+                    errMsg = t.message ?: t.javaClass.simpleName
+                } finally {
+                    mainHandler.post {
+                        gadgetSwitchBusy = false
+                        lastPureAcmAttemptFailed = toPureAcm && (!ok || errMsg != null)
+                        if (toPureAcm && ok && usbLink?.isManualEnabled() != true) {
+                            usbLink?.setManualEnabled(true)
+                        }
+                        updateGadgetBanner()
+                        updateButtonLabels()
+                        updateStatusText()
+                        val fnStr = id.functions.ifEmpty { "-" }
+                        val cfgfsStr = id.sysUsbConfigfs.ifEmpty { "-" }
+                        val msg = if (errMsg != null) {
+                            "가젯 전환 오류: $errMsg"
+                        } else if (toPureAcm) {
+                            val ipHint = if (id.wlanIp.isNotEmpty()) "${id.wlanIp}:5555" else "172.19.110.168:5555"
+                            if (ok) "1d6b:0104 적용 성공 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr) · 무선 ADB $ipHint"
+                            else "1d6b:0104 적용 실패 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr)"
+                        } else {
+                            if (ok) "순정 USB(04e8:6860) 복원 완료 · DR-daemon 재기동"
+                            else "순정 복원 확인 필요 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr)"
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        mainHandler.postDelayed({ refreshGadgetIdentityAsync() }, 1200L)
+                    }
+                }
+            }
+        }
+        bar.addView(gadgetBtn, chipLp())
 
         usbRxBtn = makeChipButton("") {
             val cur = usbLink?.isManualEnabled() == true
@@ -591,8 +697,111 @@ class MainActivity : Activity() {
             else -> "아트: 숨김"
         }
         usbRxBtn.text = if (usbLink?.isManualEnabled() == true) "USB: ttyGS0" else "USB: OFF"
+        gadgetBtn.text = when {
+            gadgetSwitchBusy -> "가젯 전환중..."
+            currentGadget.isPureAcmHud() -> "가젯: ACM(1d6b)"
+            else -> "가젯: 순정(04e8)"
+        }
         val pct = (getEffectiveBrightness() * 100).toInt()
         brightnessBtn.text = if (prefs.autoBrightnessEnabled) "자동 $pct%" else "수동 $pct%"
+    }
+
+    private fun ensureDefaultAcmAndRxOnStart() {
+        if (gadgetSwitchBusy || gadgetExecutor.isShutdown || userRestoredStockInSession) return
+        gadgetExecutor.execute {
+            val initial = UsbAccessoryLink.readGadgetIdentityViaRoot()
+            currentGadget = initial
+            if (initial.isPureAcmHud()) {
+                mainHandler.post {
+                    if (!isFinishing && !isDestroyed) {
+                        if (usbLink?.isManualEnabled() != true) {
+                            usbLink?.setManualEnabled(true)
+                        }
+                        updateGadgetBanner()
+                        updateButtonLabels()
+                        updateStatusText()
+                    }
+                }
+                return@execute
+            }
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    gadgetSwitchBusy = true
+                    updateButtonLabels()
+                }
+            }
+            var ok = false
+            var id = initial
+            var errMsg: String? = null
+            try {
+                val res = UsbAccessoryLink.switchToPureAcmGadgetViaRoot()
+                ok = res.first
+                id = res.second
+                currentGadget = id
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+            } finally {
+                mainHandler.post {
+                    gadgetSwitchBusy = false
+                    if (!isFinishing && !isDestroyed) {
+                        lastPureAcmAttemptFailed = !ok || errMsg != null
+                        if (usbLink?.isManualEnabled() != true) {
+                            usbLink?.setManualEnabled(true)
+                        }
+                        updateGadgetBanner()
+                        updateButtonLabels()
+                        updateStatusText()
+                        val msg = if (errMsg != null) {
+                            "자동 ACM 전환 오류: $errMsg"
+                        } else if (ok) {
+                            "기본 ACM 자동 전환 완료 (1d6b:0104 · ttyGS0 수신 ON)"
+                        } else {
+                            "기본 ACM 자동 전환 확인 필요 (${id.vidPid} · ${id.functions})"
+                        }
+                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        mainHandler.postDelayed({ refreshGadgetIdentityAsync() }, 1200L)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun refreshGadgetIdentityAsync() {
+        if (gadgetSwitchBusy || gadgetExecutor.isShutdown) return
+        gadgetExecutor.execute {
+            val id = UsbAccessoryLink.readGadgetIdentityViaRoot()
+            currentGadget = id
+            mainHandler.post {
+                if (!isFinishing && !isDestroyed) {
+                    updateGadgetBanner()
+                    updateButtonLabels()
+                }
+            }
+        }
+    }
+
+    private fun updateGadgetBanner() {
+        val g = currentGadget
+        val fnLabel = if (g.functions.isNotEmpty()) g.functions else "-"
+        val cfgfsLabel = if (g.sysUsbConfigfs.isNotEmpty()) "cfgfs=${g.sysUsbConfigfs}" else "cfgfs=-"
+        val adbLabel = if (g.wlanIp.isNotEmpty() && g.adbTcpPort.isNotEmpty()) {
+            "${g.wlanIp}:${g.adbTcpPort}"
+        } else if (g.wlanIp.isNotEmpty()) {
+            g.wlanIp
+        } else {
+            "Wi-Fi 미연결"
+        }
+        val (statusTag, color) = when {
+            g.isPureAcmHud() -> {
+                lastPureAcmAttemptFailed = false
+                "1d6b:0104 적용 성공" to Color.rgb(74, 222, 128)
+            }
+            g.isGoogleAoaFallback() -> "1d6b:0104 실패(AOA/18d1 튕김)" to Color.rgb(248, 113, 113)
+            lastPureAcmAttemptFailed -> "1d6b:0104 적용 실패" to Color.rgb(248, 113, 113)
+            else -> "순정" to Color.rgb(251, 191, 36)
+        }
+        gadgetBanner.text = "USB ID: ${g.vidPid} · ${g.product} [$fnLabel | $cfgfsLabel] · $statusTag  |  무선ADB: $adbLabel"
+        gadgetBanner.setTextColor(color)
     }
 
     private fun applyBrightness() {
@@ -625,14 +834,16 @@ class MainActivity : Activity() {
             else "센서없음"
         } ?: ""
         val rx = usbLink?.rxCount ?: 0L
-        val crcErr = usbLink?.crcErrorCount ?: 0L
+        val rawBytes = usbLink?.liveRawBytes ?: 0L
+        val syncMatches = usbLink?.liveSyncMatches ?: 0L
+        val crcErr = usbLink?.liveCrcErrors ?: 0L
         val hz = usbLink?.currentHz ?: stats?.hz ?: 0f
         val linkBadge = when {
-            usbState == UsbLinkState.CONNECTED -> "USB CDC-ACM (/dev/ttyGS0)"
-            usbLink?.isManualEnabled() == true -> "USB ttyGS0 대기"
-            else -> "USB 대기 (수동 ON 필요)"
+            usbState == UsbLinkState.CONNECTED -> "USB ttyGS0"
+            usbLink?.isManualEnabled() == true -> "ttyGS0 대기"
+            else -> "USB OFF"
         }
-        val line1 = "$linkBadge · ${"%.1f".format(hz)}Hz  RX:$rx  CRCerr:$crcErr  seq:${stats?.lastSeq ?: -1}"
+        val line1 = "$linkBadge · ${"%.1f".format(hz)}Hz  Raw:${rawBytes}B  Sync:$syncMatches  CRCerr:$crcErr  RX:$rx  seq:${stats?.lastSeq ?: -1}"
         val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용 (루팅 필요)" else ""
         val line2 = if (th != null) {
             "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"

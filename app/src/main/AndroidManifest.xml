@@ -22,7 +22,7 @@
             android:configChanges="orientation|screenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="landscape"
+            android:screenOrientation="reverseLandscape"
             android:showWhenLocked="true"
             android:turnScreenOn="true">
             <intent-filter>

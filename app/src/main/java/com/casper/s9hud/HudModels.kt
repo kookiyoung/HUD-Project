@@ -196,7 +196,11 @@ data class TelemetryData(
     val camDistM: Int,
     val camSection: Boolean,
     val receivedAtMs: Long,
-    val lanes: List<LaneInfo> = emptyList()
+    val lanes: List<LaneInfo> = emptyList(),
+    val nextDir: TbtDirection = TbtDirection.NONE,
+    val nextDistM: Int = 0,
+    val thirdDir: TbtDirection = TbtDirection.NONE,
+    val thirdDistM: Int = 0
 )
 
 data class MediaData(

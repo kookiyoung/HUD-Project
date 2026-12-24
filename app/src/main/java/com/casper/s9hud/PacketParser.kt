@@ -74,6 +74,10 @@ object PacketParser {
             val speed = obj.optInt("speed_kmh", 0).coerceIn(0, 399)
             val dir = TbtDirection.parse(obj.optString("dir", "NONE"))
             val distM = obj.optInt("dist_m", 0).coerceAtLeast(0)
+            val nextDir = TbtDirection.parse(obj.optString("next_dir", "NONE"))
+            val nextDistM = if (nextDir != TbtDirection.NONE) obj.optInt("next_dist_m", 0).coerceAtLeast(0) else 0
+            val thirdDir = TbtDirection.parse(obj.optString("third_dir", "NONE"))
+            val thirdDistM = if (thirdDir != TbtDirection.NONE) obj.optInt("third_dist_m", 0).coerceAtLeast(0) else 0
             val camLimit = obj.optInt("cam_limit", 0).coerceAtLeast(0)
             val camDistM = obj.optInt("cam_dist_m", 0).coerceAtLeast(0)
             val camSection = obj.optBoolean("cam_section", false)
@@ -88,7 +92,11 @@ object PacketParser {
                 camDistM = camDistM,
                 camSection = camSection,
                 receivedAtMs = nowMs,
-                lanes = lanes
+                lanes = lanes,
+                nextDir = nextDir,
+                nextDistM = nextDistM,
+                thirdDir = thirdDir,
+                thirdDistM = thirdDistM
             )
         } catch (_: Exception) {
             null

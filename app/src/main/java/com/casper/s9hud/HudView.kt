@@ -142,6 +142,21 @@ class HudView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textAlign = Paint.Align.LEFT
     }
+    private val subDistNumPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+        fontFeatureSettings = "tnum"
+        letterSpacing = -0.02f
+    }
+    private val subDistUnitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        textAlign = Paint.Align.LEFT
+    }
+    private val subSepPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+        textAlign = Paint.Align.LEFT
+        color = Color.argb(150, 255, 255, 255)
+    }
 
     private val laneRecGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -340,6 +355,10 @@ class HudView(context: Context) : View(context) {
         distNumPaint.setShadowLayer(dpPx(10f), 0f, 0f, aura)
         distUnitPaint.color = Color.WHITE
         distUnitPaint.setShadowLayer(dpPx(7f), 0f, 0f, aura)
+        subDistNumPaint.color = Color.WHITE
+        subDistNumPaint.setShadowLayer(dpPx(6f), 0f, 0f, aura)
+        subDistUnitPaint.color = Color.WHITE
+        subDistUnitPaint.setShadowLayer(dpPx(4f), 0f, 0f, aura)
 
         laneRecGlowPaint.color = haloRgb
         laneRecPaint.color = Color.WHITE
@@ -519,20 +538,37 @@ class HudView(context: Context) : View(context) {
     }
 
     private fun drawNavigationZone(canvas: Canvas, t: TelemetryData, w: Float, h: Float) {
-        if (t.dir != TbtDirection.NONE) {
-            val hasLanes = t.lanes.isNotEmpty()
-            // Strictly center [TBT Arrow + Distance] vertically (upper zone if lanes shown, full height if not)
-            val centerY = if (hasLanes) h * 0.34f else h * 0.50f
-            val box = h * 0.31f
+        val hasLanes = t.lanes.isNotEmpty()
+        val hasNext = t.nextDir != TbtDirection.NONE
+        val hasThird = t.thirdDir != TbtDirection.NONE
+        val hasSubTurns = hasNext || hasThird
 
-            // Measure distance (+15% larger, no Korean direction label)
+        if (t.dir != TbtDirection.NONE) {
+            val centerY = when {
+                hasSubTurns && hasLanes -> h * 0.255f
+                hasSubTurns -> h * 0.355f
+                hasLanes -> h * 0.34f
+                else -> h * 0.50f
+            }
+            val box = when {
+                hasSubTurns && hasLanes -> h * 0.245f
+                hasSubTurns -> h * 0.295f
+                else -> h * 0.31f
+            }
+            val numSize = when {
+                hasSubTurns && hasLanes -> h * 0.160f
+                hasSubTurns -> h * 0.185f
+                else -> h * 0.190f
+            }
+            val unitSize = numSize * 0.558f
+
             val hasDist = t.distM > 0
             var numStr = ""
             var unitStr = ""
             var numW = 0f
             var unitW = 0f
-            distNumPaint.textSize = h * 0.190f
-            distUnitPaint.textSize = h * 0.106f
+            distNumPaint.textSize = numSize
+            distUnitPaint.textSize = unitSize
             if (hasDist) {
                 val isKm = t.distM >= 1000
                 numStr = if (isKm) {
@@ -546,8 +582,15 @@ class HudView(context: Context) : View(context) {
                 unitW = distUnitPaint.measureText(unitStr)
             }
 
-            val gap = if (hasDist) w * 0.030f else 0f
-            val groupW = box + gap + numW + unitW
+            val gap = if (hasDist) w * 0.026f else 0f
+            val unitGap = w * 0.004f
+            val groupW = box + gap + numW + (if (hasDist) unitGap + unitW else 0f)
+            val maxGroupW = w * 0.44f
+            val fit = if (groupW > maxGroupW && groupW > 0f) maxGroupW / groupW else 1f
+            canvas.save()
+            if (fit < 1f) {
+                canvas.scale(fit, fit, w * 0.25f, centerY)
+            }
             val groupStartX = (w * 0.25f) - (groupW * 0.5f)
             val arrowCx = groupStartX + box * 0.5f
             rectA.set(arrowCx - box * 0.5f, centerY - box * 0.5f, arrowCx + box * 0.5f, centerY + box * 0.5f)
@@ -557,23 +600,137 @@ class HudView(context: Context) : View(context) {
                 val textX = groupStartX + box + gap
                 val baselineY = centerY - (distNumPaint.descent() + distNumPaint.ascent()) * 0.5f
                 canvas.drawText(numStr, textX, baselineY, distNumPaint)
-                canvas.drawText(unitStr, textX + numW + w * 0.004f, baselineY, distUnitPaint)
+                canvas.drawText(unitStr, textX + numW + unitGap, baselineY, distUnitPaint)
             }
+            canvas.restore()
         }
 
-        if (t.lanes.isNotEmpty()) {
+        if (hasSubTurns) {
+            val subY = if (hasLanes) h * 0.495f else h * 0.675f
+            val box2 = if (hasLanes) h * 0.145f else h * 0.172f
+            val num2Size = if (hasLanes) h * 0.092f else h * 0.106f
+            val unit2Size = num2Size * 0.58f
+
+            val box3 = if (hasLanes) h * 0.112f else h * 0.130f
+            val num3Size = if (hasLanes) h * 0.070f else h * 0.080f
+            val unit3Size = num3Size * 0.58f
+
+            val itemGap2 = w * 0.010f
+            val itemGap3 = w * 0.008f
+            val unitGap = w * 0.0025f
+            val sepStr = "›"
+            subSepPaint.textSize = if (hasLanes) h * 0.082f else h * 0.095f
+            val sepW = subSepPaint.measureText(sepStr)
+            val sepPad = w * 0.018f
+
+            var n2 = ""; var u2 = ""; var w2 = 0f; var nw2 = 0f; var uw2 = 0f
+            if (hasNext) {
+                w2 = box2
+                if (t.nextDistM > 0) {
+                    val isKm = t.nextDistM >= 1000
+                    n2 = if (isKm) {
+                        val km = t.nextDistM / 1000f
+                        if (km >= 10f) "${km.toInt()}" else "%.1f".format(km)
+                    } else "${t.nextDistM}"
+                    u2 = if (isKm) "km" else "m"
+                    subDistNumPaint.textSize = num2Size
+                    subDistUnitPaint.textSize = unit2Size
+                    nw2 = subDistNumPaint.measureText(n2)
+                    uw2 = subDistUnitPaint.measureText(u2)
+                    w2 += itemGap2 + nw2 + unitGap + uw2
+                }
+            }
+
+            var n3 = ""; var u3 = ""; var w3 = 0f; var nw3 = 0f; var uw3 = 0f
+            if (hasThird) {
+                w3 = box3
+                if (t.thirdDistM > 0) {
+                    val isKm = t.thirdDistM >= 1000
+                    n3 = if (isKm) {
+                        val km = t.thirdDistM / 1000f
+                        if (km >= 10f) "${km.toInt()}" else "%.1f".format(km)
+                    } else "${t.thirdDistM}"
+                    u3 = if (isKm) "km" else "m"
+                    subDistNumPaint.textSize = num3Size
+                    subDistUnitPaint.textSize = unit3Size
+                    nw3 = subDistNumPaint.measureText(n3)
+                    uw3 = subDistUnitPaint.measureText(u3)
+                    w3 += itemGap3 + nw3 + unitGap + uw3
+                }
+            }
+
+            val totalSubW = w2 + (if (hasNext && hasThird) sepPad + sepW + sepPad else 0f) + w3
+            val maxSubW = w * 0.45f
+            val subFit = if (totalSubW > maxSubW && totalSubW > 0f) maxSubW / totalSubW else 1f
+
+            canvas.save()
+            if (subFit < 1f) {
+                canvas.scale(subFit, subFit, w * 0.25f, subY)
+            }
+            var curX = (w * 0.25f) - (totalSubW * 0.5f)
+
+            if (hasNext) {
+                val acx = curX + box2 * 0.5f
+                rectA.set(acx - box2 * 0.5f, subY - box2 * 0.5f, acx + box2 * 0.5f, subY + box2 * 0.5f)
+                drawModernTbtArrow(canvas, t.nextDir, rectA, 255)
+                if (t.nextDistM > 0) {
+                    subDistNumPaint.textSize = num2Size
+                    subDistUnitPaint.textSize = unit2Size
+                    subDistNumPaint.alpha = 255
+                    subDistUnitPaint.alpha = 255
+                    val tx = curX + box2 + itemGap2
+                    val by = subY - (subDistNumPaint.descent() + subDistNumPaint.ascent()) * 0.5f
+                    canvas.drawText(n2, tx, by, subDistNumPaint)
+                    canvas.drawText(u2, tx + nw2 + unitGap, by, subDistUnitPaint)
+                }
+                curX += w2
+            }
+
+            if (hasNext && hasThird) {
+                curX += sepPad
+                val sby = subY - (subSepPaint.descent() + subSepPaint.ascent()) * 0.5f
+                canvas.drawText(sepStr, curX, sby, subSepPaint)
+                curX += sepW + sepPad
+            }
+
+            if (hasThird) {
+                val acx = curX + box3 * 0.5f
+                rectA.set(acx - box3 * 0.5f, subY - box3 * 0.5f, acx + box3 * 0.5f, subY + box3 * 0.5f)
+                drawModernTbtArrow(canvas, t.thirdDir, rectA, 230)
+                if (t.thirdDistM > 0) {
+                    subDistNumPaint.textSize = num3Size
+                    subDistUnitPaint.textSize = unit3Size
+                    subDistNumPaint.alpha = 230
+                    subDistUnitPaint.alpha = 230
+                    val tx = curX + box3 + itemGap3
+                    val by = subY - (subDistNumPaint.descent() + subDistNumPaint.ascent()) * 0.5f
+                    canvas.drawText(n3, tx, by, subDistNumPaint)
+                    canvas.drawText(u3, tx + nw3 + unitGap, by, subDistUnitPaint)
+                    subDistNumPaint.alpha = 255
+                    subDistUnitPaint.alpha = 255
+                }
+            }
+
+            canvas.restore()
+        }
+
+        if (hasLanes) {
             leftHDividerPaint.strokeWidth = maxOf(1.2f, density * 0.7f)
             canvas.drawLine(w * 0.06f, h * 0.595f, w * 0.44f, h * 0.595f, leftHDividerPaint)
             drawLaneGuidanceBar(canvas, t.lanes, w, h)
         }
     }
 
-    private fun drawModernTbtArrow(canvas: Canvas, dir: TbtDirection, r: RectF) {
+    private fun drawModernTbtArrow(canvas: Canvas, dir: TbtDirection, r: RectF, alpha: Int = 255) {
         val cx = r.centerX()
         val cy = r.centerY()
         val s = minOf(r.width(), r.height()) * 0.43f
-        val coreW = maxOf(10f, s * 0.27f)
+        val coreW = maxOf(5.5f, s * 0.26f)
         tbtCorePaint.strokeWidth = coreW
+        val prevCoreAlpha = tbtCorePaint.alpha
+        val prevHeadAlpha = tbtHeadFillPaint.alpha
+        tbtCorePaint.alpha = alpha
+        tbtHeadFillPaint.alpha = alpha
 
         pathA.reset()
         when (dir) {
@@ -659,6 +816,8 @@ class HudView(context: Context) : View(context) {
             }
             TbtDirection.NONE -> Unit
         }
+        tbtCorePaint.alpha = prevCoreAlpha
+        tbtHeadFillPaint.alpha = prevHeadAlpha
     }
 
     private fun drawCircleLineBloom(canvas: Canvas, cx: Float, cy: Float, s: Float, coreW: Float) {

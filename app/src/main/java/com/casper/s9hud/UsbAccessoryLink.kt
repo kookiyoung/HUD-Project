@@ -57,6 +57,46 @@ class UsbAccessoryLink(
     var currentHz: Float = 0f
         private set
 
+    @Volatile
+    private var rawBytesCount: Long = 0L
+
+    @Volatile
+    private var syncMatchCount: Long = 0L
+
+    @Volatile
+    private var activeReader: UsbFrameCodec.L2FrameReader? = null
+
+    val liveRawBytes: Long
+        get() = activeReader?.rawBytesRead ?: rawBytesCount
+
+    val liveSyncMatches: Long
+        get() = activeReader?.syncMatchCount ?: syncMatchCount
+
+    val liveCrcErrors: Long
+        get() = activeReader?.crcErrorCount ?: crcErrorCount
+
+    data class GadgetIdentity(
+        val vidPid: String,
+        val rawIdVendor: String,
+        val rawIdProduct: String,
+        val product: String,
+        val functions: String,
+        val udc: String,
+        val sysUsbConfig: String,
+        val sysUsbConfigfs: String,
+        val wlanIp: String,
+        val adbTcpPort: String
+    ) {
+        fun isTargetVidPid(): Boolean = vidPid.equals(HUD_VID_PID, ignoreCase = true)
+
+        fun isPureAcmFunction(): Boolean = functions.equals("acm", ignoreCase = true)
+
+        fun isGoogleAoaFallback(): Boolean = vidPid.startsWith("18d1:", ignoreCase = true)
+
+        fun isPureAcmHud(): Boolean =
+            isTargetVidPid() && isPureAcmFunction() && udc.isNotEmpty()
+    }
+
     private val lock = Any()
     private val sessionGen = java.util.concurrent.atomic.AtomicInteger(0)
     private var readerThread: Thread? = null
@@ -100,6 +140,9 @@ class UsbAccessoryLink(
             rxCount = 0L
             crcErrorCount = 0L
             parseErrorCount = 0L
+            rawBytesCount = 0L
+            syncMatchCount = 0L
+            activeReader = null
             currentHz = 0f
             seqFilter.reset()
             startReaderLoop()
@@ -164,12 +207,15 @@ class UsbAccessoryLink(
                 updateState(UsbLinkState.CONNECTED, "CDC-ACM 읽기 전용 ($TTY_DEVICE)")
                 val input = BufferedInputStream(proc.inputStream, 16 * 1024)
                 val reader = UsbFrameCodec.L2FrameReader(input)
+                activeReader = reader
 
                 var windowStartMs = SystemClock.elapsedRealtime()
                 var windowCount = 0
 
                 while (started && manualEnabled) {
                     val frame = reader.nextFrame() ?: break
+                    rawBytesCount = reader.rawBytesRead
+                    syncMatchCount = reader.syncMatchCount
                     crcErrorCount = reader.crcErrorCount
                     val nowMs = SystemClock.elapsedRealtime()
                     when (frame.type) {
@@ -207,14 +253,25 @@ class UsbAccessoryLink(
                             mediaExecutor.execute { handleMediaJson(json) }
                         }
                     }
+                    rawBytesCount = reader.rawBytesRead
+                    syncMatchCount = reader.syncMatchCount
                     crcErrorCount = reader.crcErrorCount
                 }
+                rawBytesCount = reader.rawBytesRead
+                syncMatchCount = reader.syncMatchCount
                 crcErrorCount = reader.crcErrorCount
             } catch (e: Throwable) {
                 if (started && manualEnabled) {
                     Log.w(TAG, "CDC-ACM read loop error: ${e.message}")
                 }
             } finally {
+                val r = activeReader
+                if (r != null) {
+                    rawBytesCount = r.rawBytesRead
+                    syncMatchCount = r.syncMatchCount
+                    crcErrorCount = r.crcErrorCount
+                    activeReader = null
+                }
                 try {
                     proc?.destroy()
                 } catch (_: Throwable) {
@@ -241,11 +298,12 @@ class UsbAccessoryLink(
     private fun prepareTtyGs0ViaRoot(): Boolean {
         val cmd = "pkill -f '[c]at /dev/ttyGS0' 2>/dev/null || true; " +
             "stop DR-daemon 2>/dev/null || true; " +
+            "[ -e $TTY_DEVICE ] && chmod 666 $TTY_DEVICE 2>/dev/null || true; " +
             "[ -e $TTY_DEVICE ] && " +
             "(if [ -x /data/adb/magisk/busybox ]; then " +
             "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts min 0 time 1 && " +
             "/data/adb/magisk/busybox dd if=$TTY_DEVICE of=/dev/null bs=4096 count=4 2>/dev/null || true; " +
-            "/data/adb/magisk/busybox stty -F $TTY_DEVICE min 1 time 0; " +
+            "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts min 1 time 0; " +
             "else stty -F $TTY_DEVICE 0:0:cbd:a00:3:1c:7f:15:4:0:1:0:11:13:1a:0:12:f:17:16:0:0:0; fi) 2>/dev/null || true; " +
             "[ -r $TTY_DEVICE ]"
         var proc: java.lang.Process? = null
@@ -358,5 +416,165 @@ class UsbAccessoryLink(
     companion object {
         private const val TAG = "CasperHUD-USB"
         private const val TTY_DEVICE = "/dev/ttyGS0"
+        const val HUD_VID_PID = "1d6b:0104"
+        const val HUD_PRODUCT_NAME = "Casper-S9-HUD"
+        private const val G1 = "/config/usb_gadget/g1"
+        private const val ANDROID0 = "/sys/class/android_usb/android0"
+        private const val DEFAULT_UDC_NAME = "10c00000.dwc3"
+
+        private fun runRootCapture(cmd: String, timeoutMs: Long = 4000L): Pair<Int, String> {
+            var proc: java.lang.Process? = null
+            var readerThread: Thread? = null
+            return try {
+                proc = ProcessBuilder("su", "-c", cmd)
+                    .redirectErrorStream(true)
+                    .start()
+                val sb = StringBuilder(1024)
+                val stream = proc.inputStream
+                readerThread = Thread({
+                    try {
+                        val buf = ByteArray(1024)
+                        while (sb.length < 16384) {
+                            val n = stream.read(buf)
+                            if (n <= 0) break
+                            val remaining = 16384 - sb.length
+                            sb.append(String(buf, 0, minOf(n, remaining), Charsets.UTF_8))
+                        }
+                    } catch (_: Throwable) {
+                    }
+                }, "hud-su-drain").apply {
+                    isDaemon = true
+                    start()
+                }
+                val finished = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
+                if (!finished) {
+                    proc.destroyForcibly()
+                    try {
+                        readerThread.join(300L)
+                    } catch (_: InterruptedException) {
+                    }
+                    Pair(-1, "timeout")
+                } else {
+                    try {
+                        readerThread.join(500L)
+                    } catch (_: InterruptedException) {
+                    }
+                    Pair(proc.exitValue(), sb.toString().trim())
+                }
+            } catch (e: Throwable) {
+                Pair(-2, e.message ?: e.javaClass.simpleName)
+            } finally {
+                try {
+                    proc?.destroy()
+                } catch (_: Throwable) {
+                }
+            }
+        }
+
+        fun readGadgetIdentityViaRoot(): GadgetIdentity {
+            val cmd = "echo \"VID=\$(cat $G1/idVendor 2>/dev/null)\"; " +
+                "echo \"PID=\$(cat $G1/idProduct 2>/dev/null)\"; " +
+                "echo \"PROD=\$(cat $G1/strings/0x409/product 2>/dev/null)\"; " +
+                "echo \"FN=\$(cat $ANDROID0/functions 2>/dev/null)\"; " +
+                "echo \"UDC=\$(cat $G1/UDC 2>/dev/null)\"; " +
+                "echo \"CFG=\$(getprop sys.usb.config)\"; " +
+                "echo \"CFGFS=\$(getprop sys.usb.configfs)\"; " +
+                "echo \"WLAN=\$(ip -4 addr show wlan0 2>/dev/null | awk '/inet / {print \$2}' | cut -d/ -f1 | head -n 1)\"; " +
+                "echo \"TCP=\$(getprop service.adb.tcp.port)\""
+            val (rc, out) = runRootCapture(cmd, 3000L)
+            if (rc != 0) {
+                return GadgetIdentity("미확인", "", "", "미확인", "", "", "", "", "", "")
+            }
+            val map = HashMap<String, String>()
+            for (line in out.lines()) {
+                val eq = line.indexOf('=')
+                if (eq > 0) {
+                    map[line.substring(0, eq).trim()] = line.substring(eq + 1).trim()
+                }
+            }
+            val rawVid = map["VID"] ?: ""
+            val rawPid = map["PID"] ?: ""
+            val vid = rawVid.removePrefix("0x").removePrefix("0X").lowercase()
+            val pid = rawPid.removePrefix("0x").removePrefix("0X").lowercase()
+            val vidPid = if (vid.isNotEmpty() && pid.isNotEmpty()) "$vid:$pid" else "미확인"
+            return GadgetIdentity(
+                vidPid = vidPid,
+                rawIdVendor = rawVid,
+                rawIdProduct = rawPid,
+                product = (map["PROD"] ?: "").ifEmpty { "(없음)" },
+                functions = map["FN"] ?: "",
+                udc = map["UDC"] ?: "",
+                sysUsbConfig = map["CFG"] ?: "",
+                sysUsbConfigfs = map["CFGFS"] ?: "",
+                wlanIp = map["WLAN"] ?: "",
+                adbTcpPort = map["TCP"] ?: ""
+            )
+        }
+
+        /**
+         * Manual-only runtime switch for Samsung Exynos 9810 (CONFIG_USB_ANDROID_SAMSUNG_COMPOSITE=y):
+         * - NEVER unlinks/relinks /config/usb_gadget/g1/configs/b.1/ symlinks (avoids kernel misc_open deadlock).
+         * - Sets sys.usb.config=none and sys.usb.configfs=2 (runtime-only) to disable ALL init.usb*.rc
+         *   18d1:2d00..2d05 AOA triggers.
+         * - Selects pure CDC-ACM via android0/functions="acm" with 0x1d6b:0x0104 / Casper-S9-HUD.
+         * - NEVER writes persist.sys.usb.config and NEVER runs on boot — reboot restores stock ADB.
+         */
+        fun switchToPureAcmGadgetViaRoot(): Pair<Boolean, GadgetIdentity> {
+            val cmd = "UDC_VAL=\$(cat $G1/UDC 2>/dev/null); " +
+                "[ -z \"\$UDC_VAL\" ] && UDC_VAL=\$(getprop sys.usb.controller); " +
+                "[ -z \"\$UDC_VAL\" ] && UDC_VAL=$DEFAULT_UDC_NAME; " +
+                "stop DR-daemon >/dev/null 2>&1 || true; " +
+                "setprop sys.usb.config none; " +
+                "i=0; while [ \$i -lt 15 ] && [ \"\$(getprop sys.usb.state)\" != \"none\" ]; do sleep 0.1; i=\$((i+1)); done; " +
+                "setprop sys.usb.configfs 2; " +
+                "echo 0 > $ANDROID0/enable 2>/dev/null || true; " +
+                "echo 0x1d6b > $G1/idVendor; " +
+                "echo 0x0104 > $G1/idProduct; " +
+                "echo 0x02 > $G1/bDeviceClass; " +
+                "echo 0x00 > $G1/bDeviceSubClass; " +
+                "echo 0x00 > $G1/bDeviceProtocol; " +
+                "echo \"CasperHUD\" > $G1/strings/0x409/manufacturer; " +
+                "echo \"$HUD_PRODUCT_NAME\" > $G1/strings/0x409/product; " +
+                "echo \"acm\" > $ANDROID0/functions; " +
+                "echo \"\$UDC_VAL\" > $G1/UDC; " +
+                "echo 1 > $ANDROID0/enable; " +
+                "setprop service.adb.tcp.port 5555; start adbd >/dev/null 2>&1 || true; " +
+                "if [ -e $TTY_DEVICE ]; then chmod 666 $TTY_DEVICE 2>/dev/null || true; " +
+                "if [ -x /data/adb/magisk/busybox ]; then " +
+                "/data/adb/magisk/busybox stty -F $TTY_DEVICE raw -echo -echoe -echok -echonl -icanon -isig -icrnl -inlcr -ixon -ixoff -istrip -opost clocal -crtscts min 1 time 0 </dev/null >/dev/null 2>&1 || true; fi; fi; " +
+                "sleep 0.2"
+            runRootCapture(cmd, 10000L)
+            val id = readGadgetIdentityViaRoot()
+            return Pair(id.isPureAcmHud(), id)
+        }
+
+        /**
+         * Manual-only restore back to stock Samsung runtime USB composite (04e8:6860, mtp,acm,conn_gadget,adb).
+         * NEVER touches configs/b.1/ symlinks.
+         */
+        fun restoreStockGadgetViaRoot(): Pair<Boolean, GadgetIdentity> {
+            val cmd = "UDC_VAL=\$(cat $G1/UDC 2>/dev/null); " +
+                "[ -z \"\$UDC_VAL\" ] && UDC_VAL=\$(getprop sys.usb.controller); " +
+                "[ -z \"\$UDC_VAL\" ] && UDC_VAL=$DEFAULT_UDC_NAME; " +
+                "echo 0 > $ANDROID0/enable 2>/dev/null || true; " +
+                "setprop sys.usb.configfs 1; " +
+                "echo 0x04e8 > $G1/idVendor; " +
+                "echo 0x6860 > $G1/idProduct; " +
+                "echo 0x00 > $G1/bDeviceClass; " +
+                "echo 0x00 > $G1/bDeviceSubClass; " +
+                "echo 0x00 > $G1/bDeviceProtocol; " +
+                "echo \"SAMSUNG\" > $G1/strings/0x409/manufacturer; " +
+                "echo \"SAMSUNG_Android\" > $G1/strings/0x409/product; " +
+                "echo \"mtp,acm,conn_gadget,adb\" > $ANDROID0/functions; " +
+                "echo \"\$UDC_VAL\" > $G1/UDC; " +
+                "echo 1 > $ANDROID0/enable; " +
+                "setprop sys.usb.config mtp,conn_gadget,adb; " +
+                "start adbd >/dev/null 2>&1 || true; " +
+                "start DR-daemon >/dev/null 2>&1 || true; " +
+                "sleep 0.2"
+            runRootCapture(cmd, 10000L)
+            val id = readGadgetIdentityViaRoot()
+            return Pair(id.vidPid.equals("04e8:6860", ignoreCase = true), id)
+        }
     }
 }
