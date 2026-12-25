@@ -82,12 +82,30 @@ object PacketParser {
             val camDistM = obj.optInt("cam_dist_m", 0).coerceAtLeast(0)
             val camSection = obj.optBoolean("cam_section", false)
             val lanes = parseLanes(obj.optJSONArray("lanes"))
+            val pdwZones = parseIntList(obj.optJSONArray("pdw_zones"), 6)
+            val evBatt = if (obj.has("ev_batt_pct") && !obj.isNull("ev_batt_pct")) {
+                obj.optInt("ev_batt_pct", 0).coerceIn(0, 100)
+            } else null
+            val evRange = if (obj.has("ev_range_km") && !obj.isNull("ev_range_km")) {
+                obj.optInt("ev_range_km", 0).coerceAtLeast(0)
+            } else null
+
+            // Optional nested raw AA "tbt" object: {ev, side, r_exit, r_ang, road, dist, code}
+            val tbtObj = obj.optJSONObject("tbt")
+            val tbtEv = tbtObj?.optInt("ev", 0)?.coerceAtLeast(0) ?: 0
+            val tbtSide = tbtObj?.optInt("side", 0)?.coerceAtLeast(0) ?: 0
+            val tbtExit = tbtObj?.optInt("r_exit", 0)?.coerceAtLeast(0) ?: 0
+            val tbtAngle = tbtObj?.optInt("r_ang", 0)?.coerceIn(0, 360) ?: 0
+            val tbtRoad = tbtObj?.optString("road", "")?.trim().orEmpty()
+            val tbtCode = tbtObj?.optInt("code", 0)?.coerceAtLeast(0) ?: 0
+            val tbtDist = tbtObj?.optInt("dist", -1) ?: -1
+            val finalDistM = if (tbtDist >= 0) tbtDist else distM
 
             TelemetryData(
                 seq = seq,
                 speedKmh = speed,
                 dir = dir,
-                distM = distM,
+                distM = finalDistM,
                 camLimit = camLimit,
                 camDistM = camDistM,
                 camSection = camSection,
@@ -96,11 +114,84 @@ object PacketParser {
                 nextDir = nextDir,
                 nextDistM = nextDistM,
                 thirdDir = thirdDir,
-                thirdDistM = thirdDistM
+                thirdDistM = thirdDistM,
+                roadName = obj.optString("road_name", "").trim(),
+                adminArea = obj.optString("admin_area", "").trim(),
+                crossroadName = obj.optString("crossroad", "").trim(),
+                camSectionAvgKmh = obj.optInt("cam_avg_kmh", 0).coerceAtLeast(0),
+                sccActive = obj.optBoolean("scc_on", false),
+                sccSetSpeed = obj.optInt("scc_set", 0).coerceAtLeast(0),
+                lfaActive = obj.optBoolean("lfa_on", false),
+                evBatteryPct = evBatt,
+                evRangeKm = evRange,
+                regenLevel = obj.optInt("regen_lv", 0).coerceIn(0, 3),
+                isIPedal = obj.optBoolean("i_pedal", false),
+                autoHold = obj.optString("hold", "").trim(),
+                etaText = obj.optString("eta", "").trim(),
+                totalRemainDistM = obj.optInt("remain_dist_m", 0).coerceAtLeast(0),
+                gear = obj.optString("gear", "D").trim(),
+                turnSignal = obj.optString("turn_signal", "").trim(),
+                bcwLeft = obj.optBoolean("bcw_left", false),
+                bcwRight = obj.optBoolean("bcw_right", false),
+                pdwActive = obj.optBoolean("pdw_on", false),
+                pdwZones = pdwZones,
+                pdwMinCm = obj.optInt("pdw_min_cm", 0).coerceAtLeast(0),
+                tbtEv = tbtEv,
+                tbtSide = tbtSide,
+                tbtExit = tbtExit,
+                tbtAngle = tbtAngle,
+                tbtRoad = tbtRoad,
+                tbtCode = tbtCode,
+                remoteConfig = parseRemoteConfig(obj.optJSONObject("cfg"))
             )
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun parseRemoteConfig(cfgObj: JSONObject?): RemoteHudConfig? {
+        if (cfgObj == null) return null
+        val version = cfgObj.optInt("v", 0)
+        if (version <= 0) return null
+        return RemoteHudConfig(
+            version = version,
+            mirrorH = optFlag(cfgObj, "mh"),
+            mirrorV = optFlag(cfgObj, "mv"),
+            dayNightMode = if (cfgObj.has("dn") && !cfgObj.isNull("dn")) {
+                cfgObj.optInt("dn", 0).coerceIn(0, 2)
+            } else null,
+            nightBrightnessPct = if (cfgObj.has("nb") && !cfgObj.isNull("nb")) {
+                cfgObj.optInt("nb", 70).coerceIn(30, 90)
+            } else null,
+            tunnelFast = optFlag(cfgObj, "tf"),
+            dayHbm = optFlag(cfgObj, "hbm"),
+            cameraViewMode = optFlag(cfgObj, "cam"),
+            filmAttachMode = optFlag(cfgObj, "film"),
+            tbtTtcSec = if (cfgObj.has("ttc") && !cfgObj.isNull("ttc")) {
+                if (cfgObj.optInt("ttc", 30) >= 45) 60 else 30
+            } else null
+        )
+    }
+
+    private fun optFlag(obj: JSONObject, key: String): Boolean? {
+        if (!obj.has(key) || obj.isNull(key)) return null
+        val raw = obj.opt(key)
+        return when (raw) {
+            is Boolean -> raw
+            is Number -> raw.toInt() != 0
+            is String -> raw.equals("1") || raw.equals("true", ignoreCase = true) || raw.equals("on", ignoreCase = true)
+            else -> null
+        }
+    }
+
+    private fun parseIntList(arr: org.json.JSONArray?, maxLen: Int): List<Int> {
+        if (arr == null || arr.length() == 0) return emptyList()
+        val n = minOf(arr.length(), maxLen)
+        val out = ArrayList<Int>(n)
+        for (i in 0 until n) {
+            out.add(arr.optInt(i, 0).coerceIn(0, 3))
+        }
+        return out
     }
 
     private fun parseLanes(arr: org.json.JSONArray?): List<LaneInfo> {
@@ -116,7 +207,7 @@ object PacketParser {
                 if (d.isNotEmpty()) dirs.add(d)
             }
             if (dirs.isEmpty()) continue
-            val rec = laneObj.optBoolean("rec", false)
+            val rec = if (laneObj.has("rec")) laneObj.optBoolean("rec", false) else laneObj.optBoolean("hi", false)
             out.add(LaneInfo(dirs = dirs, recommended = rec))
         }
         return out

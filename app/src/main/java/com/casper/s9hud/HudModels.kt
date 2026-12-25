@@ -14,6 +14,8 @@ enum class TbtDirection {
     UTURN_LEFT,
     UTURN_RIGHT,
     ROUNDABOUT,
+    FERRY_BOAT,
+    FERRY_TRAIN,
     DEST;
 
     fun koreanLabel(): String {
@@ -28,6 +30,8 @@ enum class TbtDirection {
             SHARP_RIGHT -> "급우회전"
             UTURN_LEFT, UTURN_RIGHT -> "유턴 방면"
             ROUNDABOUT -> "회전교차로"
+            FERRY_BOAT -> "선박 페리"
+            FERRY_TRAIN -> "열차 페리"
             DEST -> "목적지 방면"
         }
     }
@@ -47,6 +51,8 @@ enum class TbtDirection {
                 "UTURN", "U_TURN", "UTURN_LEFT", "U_TURN_LEFT" -> UTURN_LEFT
                 "UTURN_RIGHT", "U_TURN_RIGHT" -> UTURN_RIGHT
                 "ROUNDABOUT", "ROTARY" -> ROUNDABOUT
+                "FERRY_BOAT", "FERRY" -> FERRY_BOAT
+                "FERRY_TRAIN", "TRAIN_FERRY" -> FERRY_TRAIN
                 "DEST", "DESTINATION", "ARRIVE", "FINISH" -> DEST
                 else -> NONE
             }
@@ -187,6 +193,19 @@ data class LaneInfo(
     val recommended: Boolean
 )
 
+data class RemoteHudConfig(
+    val version: Int,
+    val mirrorH: Boolean? = null,
+    val mirrorV: Boolean? = null,
+    val dayNightMode: Int? = null,
+    val nightBrightnessPct: Int? = null,
+    val tunnelFast: Boolean? = null,
+    val dayHbm: Boolean? = null,
+    val cameraViewMode: Boolean? = null,
+    val filmAttachMode: Boolean? = null,
+    val tbtTtcSec: Int? = null
+)
+
 data class TelemetryData(
     val seq: Long,
     val speedKmh: Int,
@@ -200,7 +219,38 @@ data class TelemetryData(
     val nextDir: TbtDirection = TbtDirection.NONE,
     val nextDistM: Int = 0,
     val thirdDir: TbtDirection = TbtDirection.NONE,
-    val thirdDistM: Int = 0
+    val thirdDistM: Int = 0,
+    // Optional extended Gen5W / vehicle fields for the 5-scene HUD UI
+    val roadName: String = "",
+    val adminArea: String = "",
+    val crossroadName: String = "",
+    val camSectionAvgKmh: Int = 0,
+    val sccActive: Boolean = false,
+    val sccSetSpeed: Int = 0,
+    val lfaActive: Boolean = false,
+    val evBatteryPct: Int? = null,
+    val evRangeKm: Int? = null,
+    val regenLevel: Int = 0,
+    val isIPedal: Boolean = false,
+    val autoHold: String = "",
+    val etaText: String = "",
+    val totalRemainDistM: Int = 0,
+    val gear: String = "D",
+    val turnSignal: String = "",
+    val bcwLeft: Boolean = false,
+    val bcwRight: Boolean = false,
+    val pdwActive: Boolean = false,
+    val pdwZones: List<Int> = emptyList(),
+    val pdwMinCm: Int = 0,
+    // Raw AA TBT fields preserved without cluster compression (nested "tbt" JSON)
+    val tbtEv: Int = 0,
+    val tbtSide: Int = 0,
+    val tbtExit: Int = 0,
+    val tbtAngle: Int = 0,
+    val tbtRoad: String = "",
+    val tbtCode: Int = 0,
+    // Optional remote HUD options pushed from Gen5W Admin screen (nested "cfg" JSON)
+    val remoteConfig: RemoteHudConfig? = null
 )
 
 data class MediaData(

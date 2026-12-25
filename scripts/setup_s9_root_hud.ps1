@@ -11,8 +11,8 @@
 .PARAMETER InstallAcc
     Push and install rooting\packages\acc_*.zip via Magisk CLI (requires reboot after install).
 .PARAMETER ConfigureAcc
-    Apply recommended in-car charging limits (pc=60, rc=45, sc=10, mt=42, rt=37, mcc=500,
-    prioritize_batt_idle_mode=true) and print `acc -i` and `acc -t`.
+    Apply recommended in-car charging limits (pc=50, rc=40, cc=45, sc=10, mt=42, rt=37,
+    dp=-, allow_idle_above_pcap=false, prioritize_batt_idle_mode=false, batt_slate_mode) and print `acc -i` and `acc -t`.
 .PARAMETER SkipDebloat
     Skip running debloat_s9.ps1 during default mode.
 .PARAMETER SkipHudInstall
@@ -127,7 +127,7 @@ if ($ConfigureAcc) {
         exit 5
     }
     $accCmd = "if command -v acc >/dev/null 2>&1; then ACC=acc; else ACC=/dev/.vr25/acc/acc.sh; fi"
-    & adb -s $TargetSerial shell "su -c '$accCmd; `$ACC -s pc=60 rc=45 sc=10 mt=42 rt=37; `$ACC -s prioritize_batt_idle_mode=true'"
+    & adb -s $TargetSerial shell "su -c '$accCmd; `$ACC -s pc=50 rc=40 cc=45 sc=10 mt=42 rt=37; `$ACC -s dp=- allow_idle_above_pcap=false prioritize_batt_idle_mode=false; `$ACC -s s=\"battery/batt_slate_mode 0 1\"'"
     if ($LASTEXITCODE -ne 0) {
         Write-Host "[WARN] ACC core configuration returned non-zero exit code $LASTEXITCODE" -ForegroundColor Yellow
     }

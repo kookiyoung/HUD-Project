@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -22,6 +23,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -33,15 +35,21 @@ class MainActivity : Activity() {
     private lateinit var artCache: AlbumArtCache
     private lateinit var gadgetBanner: TextView
     private lateinit var controlBar: LinearLayout
-    private lateinit var mirrorBtn: Button
-    private lateinit var modeBtn: Button
-    private lateinit var themeBtn: Button
-    private lateinit var artBtn: Button
-    private lateinit var gadgetBtn: Button
-    private lateinit var usbRxBtn: Button
-    private lateinit var brightnessBtn: Button
     private lateinit var statusText: TextView
 
+    // Single control row buttons (Display, Ambient Light, USB/Gadget, CAM)
+    private lateinit var mirrorHBtn: Button
+    private lateinit var mirrorVBtn: Button
+    private lateinit var dayNightBtn: Button
+    private lateinit var nightBrightBtn: Button
+    private lateinit var ttcBtn: Button
+    private lateinit var tunnelBtn: Button
+    private lateinit var hbmBtn: Button
+    private lateinit var gadgetBtn: Button
+    private lateinit var usbRxBtn: Button
+    private lateinit var modeBtn: Button
+
+    private val telemetryAdapter = Gen5WTelemetryAdapter(NoOpLocationInfoProvider)
     private val gadgetExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var currentGadget: UsbAccessoryLink.GadgetIdentity =
@@ -51,6 +59,18 @@ class MainActivity : Activity() {
     private var skipAutoAcm = false
     private var userRestoredStockInSession = false
     private var statusTickCount = 0
+
+    // Debug simulator state
+    private var activeDemoScene: HudDemoScene = HudDemoScene.LIVE
+    private var simBcwOverride = false
+    private var simTurnOverride = TurnSignalState.OFF
+    private var simOverspeedOverride = false
+    private var simMediaOverride = false
+    private var simMediaUntilMs = -1L
+    private var simCallOverride = false
+    private var simCallUntilMs = -1L
+    private var simTripStartMs = -1L
+    private var simTripExpired = false
 
     private var usbLink: UsbAccessoryLink? = null
     private var thermalMonitor: ThermalPowerMonitor? = null
@@ -63,10 +83,29 @@ class MainActivity : Activity() {
     private var usbDetail: String = "대기 중"
     private var unplugRemainingSec = 0
     private var powerReceiverRegistered = false
+    private var currentNightBlend = 0f
+    @Volatile
+    private var filmAttachMode = false
+    @Volatile
+    private var lastAppliedRemoteCfgVer: Int = 0
 
     private val hideControlsRunnable = Runnable {
         controlBar.visibility = View.GONE
         hudView.controlsOverlayOpen = false
+        updateGadgetBannerVisibility()
+    }
+
+    private val popupTickRunnable = object : Runnable {
+        override fun run() {
+            val nowMs = SystemClock.elapsedRealtime()
+            val needTick = (simMediaOverride && simMediaUntilMs > 0L) ||
+                (simCallOverride && simCallUntilMs > 0L) ||
+                (activeDemoScene == HudDemoScene.SCENE_5_TRIP_SUMMARY && !simTripExpired)
+            pushCurrentUiState(nowMs)
+            if (needTick && !hudView.blankedForSleep) {
+                mainHandler.postDelayed(this, 80L)
+            }
+        }
     }
 
     private val statusRefreshRunnable = object : Runnable {
@@ -75,9 +114,9 @@ class MainActivity : Activity() {
             if (statusTickCount % 5 == 0) {
                 refreshGadgetIdentityAsync()
             }
+            pushCurrentUiState(SystemClock.elapsedRealtime())
             updateStatusText()
             hudView.localEndpointHint = formatLocalEndpoint()
-            hudView.postInvalidateOnAnimation()
             mainHandler.postDelayed(this, 1000L)
         }
     }
@@ -108,6 +147,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
 
         prefs = HudPrefs(this)
+        lastAppliedRemoteCfgVer = prefs.lastRemoteCfgVer
         artCache = AlbumArtCache(this)
 
         configureWindow()
@@ -119,6 +159,7 @@ class MainActivity : Activity() {
         hudView = HudView(this).apply {
             applyLaunchOverrides(intent)
             mirrorEnabled = prefs.mirrorEnabled
+            mirrorVertical = prefs.mirrorVertical
             cameraViewMode = prefs.cameraViewMode
             artDimMode = prefs.artDimMode
             theme = HudTheme.fromId(prefs.themeId)
@@ -141,11 +182,11 @@ class MainActivity : Activity() {
 
         gadgetBanner = TextView(this).apply {
             setTextColor(Color.rgb(251, 191, 36))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = android.graphics.Typeface.MONOSPACE
             setPadding(dp(10), dp(3), dp(10), dp(3))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#B8111318"))
+                setColor(Color.parseColor("#D9111318"))
                 setStroke(dp(1), 0x33FFFFFF)
                 cornerRadius = dp(8).toFloat()
             }
@@ -166,18 +207,20 @@ class MainActivity : Activity() {
             FrameLayout.LayoutParams.WRAP_CONTENT,
             Gravity.BOTTOM
         ).apply {
-            setMargins(dp(16), dp(8), dp(16), dp(14))
+            setMargins(dp(10), dp(4), dp(10), dp(8))
         }
         root.addView(controlBar, barLp)
 
         setContentView(root)
+        applyInitialDayNightState()
         applyBrightness()
         hideSystemBars()
         updateButtonLabels()
         updateStatusText()
         refreshGadgetIdentityAsync()
         hudView.controlsOverlayOpen = true
-        scheduleHideControls(5000L)
+        updateGadgetBannerVisibility()
+        scheduleHideControls(8000L)
 
         skipAutoAcm = intent?.getBooleanExtra("skip_auto_acm", false) == true
         startServices()
@@ -189,6 +232,7 @@ class MainActivity : Activity() {
         if (!skipAutoAcm) {
             ensureDefaultAcmAndRxOnStart()
         }
+        pushCurrentUiState(SystemClock.elapsedRealtime())
         mainHandler.postDelayed(statusRefreshRunnable, 1000L)
     }
 
@@ -204,16 +248,13 @@ class MainActivity : Activity() {
         usbLink?.handleIntent(intent)
         if (applyLaunchOverrides(intent)) {
             hudView.mirrorEnabled = prefs.mirrorEnabled
+            hudView.mirrorVertical = prefs.mirrorVertical
             hudView.cameraViewMode = prefs.cameraViewMode
-            hudView.theme = HudTheme.fromId(prefs.themeId)
-            if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
-                ambientLightController?.start()
-            } else {
-                ambientLightController?.stop()
-            }
+            ambientLightController?.setDayNightMode(prefs.dayNightMode, animate = false)
             applyBrightness()
             updateButtonLabels()
             updateStatusText()
+            pushCurrentUiState(SystemClock.elapsedRealtime())
         }
     }
 
@@ -228,6 +269,16 @@ class MainActivity : Activity() {
             prefs.mirrorEnabled = intent.getBooleanExtra("mirror", prefs.mirrorEnabled)
             changed = true
         }
+        if (intent.hasExtra("mirror_v")) {
+            prefs.mirrorVertical = intent.getBooleanExtra("mirror_v", prefs.mirrorVertical)
+            changed = true
+        }
+        if (intent.hasExtra("force_night")) {
+            val night = intent.getBooleanExtra("force_night", false)
+            prefs.dayNightMode = if (night) HudPrefs.DAY_NIGHT_FORCE_NIGHT else HudPrefs.DAY_NIGHT_FORCE_DAY
+            currentNightBlend = if (night) 1f else 0f
+            changed = true
+        }
         if (intent.hasExtra("auto_brightness")) {
             prefs.autoBrightnessEnabled = intent.getBooleanExtra("auto_brightness", prefs.autoBrightnessEnabled)
             changed = true
@@ -236,7 +287,20 @@ class MainActivity : Activity() {
             prefs.cameraViewMode = intent.getBooleanExtra("cam_mode", prefs.cameraViewMode)
             changed = true
         }
+        if (intent.hasExtra("demo_scene")) {
+            val raw = intent.getIntExtra("demo_scene", 0).coerceIn(0, HudDemoScene.values().lastIndex)
+            selectDemoScene(HudDemoScene.values()[raw])
+            changed = true
+        }
         return changed
+    }
+
+    private fun applyInitialDayNightState() {
+        currentNightBlend = when (prefs.dayNightMode) {
+            HudPrefs.DAY_NIGHT_FORCE_NIGHT -> 1.0f
+            HudPrefs.DAY_NIGHT_FORCE_DAY -> 0.0f
+            else -> ambientLightController?.nightBlend ?: 0.0f
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -316,14 +380,27 @@ class MainActivity : Activity() {
                 applyBrightness()
                 updateButtonLabels()
                 updateStatusText()
+                pushCurrentUiState(SystemClock.elapsedRealtime())
             }
         }.also { it.start() }
 
-        ambientLightController = AmbientLightController(this) { _, _ ->
-            applyBrightness()
-            updateButtonLabels()
-            updateStatusText()
-        }.also {
+        ambientLightController = AmbientLightController(
+            context = this,
+            onBrightnessChanged = { _, _ ->
+                applyBrightness()
+                updateButtonLabels()
+                updateStatusText()
+            },
+            onDayNightTransition = { _, blend, _ ->
+                currentNightBlend = blend
+                pushCurrentUiState(SystemClock.elapsedRealtime())
+                applyBrightness()
+            }
+        ).also {
+            it.nightBrightness = prefs.nightBrightness
+            it.dayHbmEnabled = prefs.dayHbmMode
+            it.tunnelFastNight = prefs.tunnelFastNight
+            it.setDayNightMode(prefs.dayNightMode, animate = false)
             if (prefs.autoBrightnessEnabled && !hudView.blankedForSleep) {
                 it.start()
             }
@@ -331,7 +408,7 @@ class MainActivity : Activity() {
     }
 
     private fun startNetworkServices() {
-        // Network sockets (TCP/UDP/RNDIS) intentionally disabled: pure unidirectional USB L2 only.
+        // Pure unidirectional USB L2 only (no TCP/UDP/RNDIS sockets).
         if (usbLink == null) {
             usbLink = UsbAccessoryLink(
                 context = this,
@@ -339,9 +416,25 @@ class MainActivity : Activity() {
                 onTelemetry = { data, stats ->
                     lastStats = stats
                     hudView.updateTelemetry(data, stats)
+                    val remoteCfg = data.remoteConfig
+                    if (remoteCfg != null && remoteCfg.version > 0 && remoteCfg.version != lastAppliedRemoteCfgVer) {
+                        lastAppliedRemoteCfgVer = remoteCfg.version
+                        mainHandler.post { applyRemoteHudConfig(remoteCfg) }
+                    }
+                    if (activeDemoScene == HudDemoScene.LIVE) {
+                        mainHandler.post {
+                            pushCurrentUiState(SystemClock.elapsedRealtime())
+                        }
+                    }
                 },
                 onMedia = { media ->
                     hudView.updateMedia(media)
+                    telemetryAdapter.onMediaUpdated(media, SystemClock.elapsedRealtime())
+                    if (activeDemoScene == HudDemoScene.LIVE) {
+                        mainHandler.post {
+                            pushCurrentUiState(SystemClock.elapsedRealtime())
+                        }
+                    }
                 },
                 onCameraFrame = { camFrame ->
                     hudView.updateCameraFrame(camFrame)
@@ -362,6 +455,157 @@ class MainActivity : Activity() {
         usbLink?.stop()
         usbLink = null
         hudView.updateCameraFrame(null)
+    }
+
+    private fun selectDemoScene(scene: HudDemoScene) {
+        activeDemoScene = scene
+        simTripExpired = false
+        if (scene == HudDemoScene.SCENE_5_TRIP_SUMMARY) {
+            simTripStartMs = SystemClock.elapsedRealtime()
+            schedulePopupTick()
+        } else {
+            simTripStartMs = -1L
+        }
+        if (scene == HudDemoScene.SCENE_3_NIGHT_ALERTS) {
+            simMediaOverride = false
+            simMediaUntilMs = -1L
+        }
+        if (this::hudView.isInitialized) {
+            pushCurrentUiState(SystemClock.elapsedRealtime())
+        }
+        if (this::mirrorHBtn.isInitialized) {
+            updateButtonLabels()
+        }
+    }
+
+    private fun applyRemoteHudConfig(cfg: RemoteHudConfig) {
+        if (isFinishing || isDestroyed) return
+        prefs.lastRemoteCfgVer = cfg.version
+        cfg.mirrorH?.let {
+            prefs.mirrorEnabled = it
+            hudView.mirrorEnabled = it
+        }
+        cfg.mirrorV?.let {
+            prefs.mirrorVertical = it
+            hudView.mirrorVertical = it
+        }
+        cfg.nightBrightnessPct?.let {
+            val f = (it.coerceIn(30, 90) / 100f)
+            prefs.nightBrightness = f
+            ambientLightController?.nightBrightness = f
+        }
+        cfg.tbtTtcSec?.let {
+            prefs.tbtTtcSec = if (it >= 45) 60 else 30
+        }
+        cfg.tunnelFast?.let {
+            prefs.tunnelFastNight = it
+            ambientLightController?.tunnelFastNight = it
+        }
+        cfg.dayHbm?.let {
+            prefs.dayHbmMode = it
+            ambientLightController?.dayHbmEnabled = it
+        }
+        cfg.dayNightMode?.let {
+            val m = it.coerceIn(0, 2)
+            prefs.dayNightMode = m
+            ambientLightController?.setDayNightMode(m, animate = true)
+            if (ambientLightController == null) {
+                currentNightBlend = if (m == HudPrefs.DAY_NIGHT_FORCE_NIGHT) 1f else 0f
+            }
+        }
+        cfg.cameraViewMode?.let {
+            prefs.cameraViewMode = it
+            hudView.cameraViewMode = it
+        }
+        cfg.filmAttachMode?.let {
+            filmAttachMode = it
+        }
+        applyBrightness()
+        updateButtonLabels()
+        updateStatusText()
+        pushCurrentUiState(SystemClock.elapsedRealtime())
+        Log.i(TAG, "Applied Gen5W remote HUD config v${cfg.version}")
+    }
+
+    private fun schedulePopupTick() {
+        mainHandler.removeCallbacks(popupTickRunnable)
+        mainHandler.postDelayed(popupTickRunnable, 80L)
+    }
+
+    private fun pushCurrentUiState(nowMs: Long) {
+        if (!this::hudView.isInitialized) return
+        val shift = hudView.getCurrentPixelShift()
+        val state = if (activeDemoScene == HudDemoScene.LIVE) {
+            telemetryAdapter.adapt(
+                telemetry = hudView.getLastTelemetry(),
+                media = hudView.getLastMedia(),
+                thermal = lastThermal,
+                nowMs = nowMs,
+                nightBlend = currentNightBlend,
+                mirrorHorizontal = prefs.mirrorEnabled,
+                mirrorVertical = prefs.mirrorVertical,
+                pixelShiftX = shift.first,
+                pixelShiftY = shift.second,
+                nightBrightnessRatio = prefs.nightBrightness,
+                filmAttachMode = filmAttachMode,
+                tbtTtcSec = prefs.tbtTtcSec
+            )
+        } else {
+            var mediaAlpha = 1f
+            if (simMediaOverride && simMediaUntilMs > 0L) {
+                val rem = simMediaUntilMs - nowMs
+                if (rem <= 0L) {
+                    simMediaOverride = false
+                    simMediaUntilMs = -1L
+                } else if (rem < 600L) {
+                    mediaAlpha = (rem / 600f).coerceIn(0f, 1f)
+                }
+            }
+            var callAlpha = 1f
+            if (simCallOverride && simCallUntilMs > 0L) {
+                val rem = simCallUntilMs - nowMs
+                if (rem <= 0L) {
+                    simCallOverride = false
+                    simCallUntilMs = -1L
+                } else if (rem < 500L) {
+                    callAlpha = (rem / 500f).coerceIn(0f, 1f)
+                }
+            }
+            var tripAlpha = 1f
+            if (activeDemoScene == HudDemoScene.SCENE_5_TRIP_SUMMARY && simTripStartMs > 0L) {
+                val elapsed = nowMs - simTripStartMs
+                if (elapsed >= Gen5WTelemetryAdapter.TRIP_SUMMARY_DURATION_MS) {
+                    simTripExpired = true
+                    tripAlpha = 0f
+                } else {
+                    tripAlpha = Gen5WTelemetryAdapter.computeFadeOutAlpha(
+                        elapsed, Gen5WTelemetryAdapter.TRIP_SUMMARY_DURATION_MS, 700L
+                    )
+                }
+            }
+            HudDebugSimulator.buildSceneState(
+                scene = activeDemoScene,
+                baseNightBlend = currentNightBlend,
+                mirrorHorizontal = prefs.mirrorEnabled,
+                mirrorVertical = prefs.mirrorVertical,
+                pixelShiftX = shift.first,
+                pixelShiftY = shift.second,
+                bcwOverride = simBcwOverride,
+                turnSignalOverride = simTurnOverride,
+                overspeedOverride = simOverspeedOverride,
+                mediaPopupOverride = simMediaOverride,
+                mediaPopupAlpha = mediaAlpha,
+                callPopupOverride = simCallOverride,
+                callPopupAlpha = callAlpha,
+                tripSummaryAlpha = tripAlpha,
+                tripExpiredToStandby = simTripExpired
+            ).copy(
+                nightBrightnessRatio = prefs.nightBrightness,
+                filmAttachMode = filmAttachMode,
+                tbtTtcSec = prefs.tbtTtcSec
+            )
+        }
+        hudView.updateUiState(state)
     }
 
     private fun registerPowerEvents() {
@@ -433,7 +677,7 @@ class MainActivity : Activity() {
         }
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        gadgetBanner.visibility = View.VISIBLE
+        updateGadgetBannerVisibility()
         startNetworkServices()
         if (reason == "USB power connected") {
             if (!skipAutoAcm && !userRestoredStockInSession && !currentGadget.isPureAcmHud()) {
@@ -451,6 +695,7 @@ class MainActivity : Activity() {
         applyBrightness()
         updateButtonLabels()
         updateStatusText()
+        pushCurrentUiState(SystemClock.elapsedRealtime())
         Log.i(TAG, "Wake restored ($reason)")
     }
 
@@ -460,183 +705,213 @@ class MainActivity : Activity() {
         gadgetBanner.visibility = View.GONE
         ambientLightController?.stop()
         mainHandler.removeCallbacks(statusRefreshRunnable)
+        mainHandler.removeCallbacks(popupTickRunnable)
         thermalMonitor?.setLowPowerMode(true)
         stopNetworkServices()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val lp = window.attributes
         lp.screenBrightness = 0.01f
         window.attributes = lp
-        Log.i(TAG, "Unplug countdown expired: screen blanked, sockets & polling paused")
+        Log.i(TAG, "Unplug countdown expired: screen blanked, polling paused")
     }
+
+    // =========================================================================
+    // Compact Single-Row Scrollable Control Bar (Real Options Only)
+    // =========================================================================
 
     private fun buildControlBar(): LinearLayout {
         val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#E6111318"))
-                setStroke(dp(1), 0x26FFFFFF)
+                setColor(Color.parseColor("#E60D1218"))
+                setStroke(dp(1), 0xFF263238.toInt())
                 cornerRadius = dp(10).toFloat()
             }
         }
 
-        mirrorBtn = makeChipButton("") {
+        // Single row: Display / Mirror / Ambient Light / USB / Gadget / CAM
+        val row2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+
+        mirrorHBtn = makeChipButton("") {
             prefs.mirrorEnabled = !prefs.mirrorEnabled
             hudView.mirrorEnabled = prefs.mirrorEnabled
-            updateButtonLabels()
-            scheduleHideControls(6000L)
-        }
-        bar.addView(mirrorBtn, chipLp())
-
-        modeBtn = makeChipButton("") {
-            prefs.cameraViewMode = !prefs.cameraViewMode
-            hudView.cameraViewMode = prefs.cameraViewMode
-            updateButtonLabels()
-            scheduleHideControls(6000L)
-        }
-        bar.addView(modeBtn, chipLp())
-
-        themeBtn = makeChipButton("") {
-            val nextId = (prefs.themeId + 1) % HudTheme.values().size
-            prefs.themeId = nextId
-            hudView.theme = HudTheme.fromId(nextId)
-            updateButtonLabels()
-            scheduleHideControls(6000L)
-        }
-        bar.addView(themeBtn, chipLp())
-
-        artBtn = makeChipButton("") {
-            val next = (prefs.artDimMode + 1) % 3
-            prefs.artDimMode = next
-            hudView.artDimMode = next
-            updateButtonLabels()
-            scheduleHideControls(5000L)
-        }
-        bar.addView(artBtn, chipLp())
-
-        gadgetBtn = makeChipButton("") {
-            if (gadgetSwitchBusy) return@makeChipButton
-            val toPureAcm = !currentGadget.isPureAcmHud()
-            userRestoredStockInSession = !toPureAcm
-            gadgetSwitchBusy = true
+            pushCurrentUiState(SystemClock.elapsedRealtime())
             updateButtonLabels()
             scheduleHideControls(8000L)
-            gadgetExecutor.execute {
-                var ok = false
-                var id = currentGadget
-                var errMsg: String? = null
-                try {
-                    val res = if (toPureAcm) {
-                        UsbAccessoryLink.switchToPureAcmGadgetViaRoot()
-                    } else {
-                        UsbAccessoryLink.restoreStockGadgetViaRoot()
-                    }
-                    ok = res.first
-                    id = res.second
-                    currentGadget = id
-                } catch (t: Throwable) {
-                    errMsg = t.message ?: t.javaClass.simpleName
-                } finally {
-                    mainHandler.post {
-                        gadgetSwitchBusy = false
-                        lastPureAcmAttemptFailed = toPureAcm && (!ok || errMsg != null)
-                        if (toPureAcm && ok && usbLink?.isManualEnabled() != true) {
-                            usbLink?.setManualEnabled(true)
-                        }
-                        updateGadgetBanner()
-                        updateButtonLabels()
-                        updateStatusText()
-                        val fnStr = id.functions.ifEmpty { "-" }
-                        val cfgfsStr = id.sysUsbConfigfs.ifEmpty { "-" }
-                        val msg = if (errMsg != null) {
-                            "가젯 전환 오류: $errMsg"
-                        } else if (toPureAcm) {
-                            val ipHint = if (id.wlanIp.isNotEmpty()) "${id.wlanIp}:5555" else "172.19.110.168:5555"
-                            if (ok) "1d6b:0104 적용 성공 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr) · 무선 ADB $ipHint"
-                            else "1d6b:0104 적용 실패 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr)"
-                        } else {
-                            if (ok) "순정 USB(04e8:6860) 복원 완료 · DR-daemon 재기동"
-                            else "순정 복원 확인 필요 (idVendor=${id.rawIdVendor}, idProduct=${id.rawIdProduct}, fn=$fnStr, cfgfs=$cfgfsStr)"
-                        }
-                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
-                        mainHandler.postDelayed({ refreshGadgetIdentityAsync() }, 1200L)
-                    }
-                }
-            }
         }
-        bar.addView(gadgetBtn, chipLp())
+        row2.addView(mirrorHBtn, chipLp())
+
+        mirrorVBtn = makeChipButton("") {
+            prefs.mirrorVertical = !prefs.mirrorVertical
+            hudView.mirrorVertical = prefs.mirrorVertical
+            pushCurrentUiState(SystemClock.elapsedRealtime())
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(mirrorVBtn, chipLp())
+
+        dayNightBtn = makeChipButton("") {
+            val next = (prefs.dayNightMode + 1) % 3
+            prefs.dayNightMode = next
+            ambientLightController?.setDayNightMode(next, animate = true)
+            if (ambientLightController == null) {
+                currentNightBlend = if (next == HudPrefs.DAY_NIGHT_FORCE_NIGHT) 1f else 0f
+                pushCurrentUiState(SystemClock.elapsedRealtime())
+            }
+            applyBrightness()
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(dayNightBtn, chipLp())
+
+        nightBrightBtn = makeChipButton("") {
+            val cur = prefs.nightBrightness
+            val next = when {
+                cur < 0.60f -> 0.70f
+                cur < 0.78f -> 0.85f
+                else -> 0.50f
+            }
+            prefs.nightBrightness = next
+            ambientLightController?.nightBrightness = next
+            pushCurrentUiState(SystemClock.elapsedRealtime())
+            applyBrightness()
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(nightBrightBtn, chipLp())
+
+        ttcBtn = makeChipButton("") {
+            prefs.tbtTtcSec = if (prefs.tbtTtcSec >= 45) 30 else 60
+            pushCurrentUiState(SystemClock.elapsedRealtime())
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(ttcBtn, chipLp())
+
+        tunnelBtn = makeChipButton("") {
+            prefs.tunnelFastNight = !prefs.tunnelFastNight
+            ambientLightController?.tunnelFastNight = prefs.tunnelFastNight
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(tunnelBtn, chipLp())
+
+        hbmBtn = makeChipButton("") {
+            prefs.dayHbmMode = !prefs.dayHbmMode
+            ambientLightController?.dayHbmEnabled = prefs.dayHbmMode
+            applyBrightness()
+            updateButtonLabels()
+            scheduleHideControls(8000L)
+        }
+        row2.addView(hbmBtn, chipLp())
+
+        gadgetBtn = makeChipButton("") {
+            handleGadgetToggleClick()
+        }
+        row2.addView(gadgetBtn, chipLp())
 
         usbRxBtn = makeChipButton("") {
             val cur = usbLink?.isManualEnabled() == true
             usbLink?.setManualEnabled(!cur)
             updateButtonLabels()
             updateStatusText()
-            scheduleHideControls(6000L)
+            scheduleHideControls(8000L)
         }
-        bar.addView(usbRxBtn, chipLp())
+        row2.addView(usbRxBtn, chipLp())
 
-        val dimDown = makeChipButton("밝기 -") {
-            if (prefs.autoBrightnessEnabled) {
-                val base = getEffectiveBrightness()
-                prefs.autoBrightnessEnabled = false
-                ambientLightController?.stop()
-                prefs.brightness = base - 0.15f
-            } else {
-                prefs.brightness = prefs.brightness - 0.15f
-            }
-            applyBrightness()
+        modeBtn = makeChipButton("") {
+            prefs.cameraViewMode = !prefs.cameraViewMode
+            hudView.cameraViewMode = prefs.cameraViewMode
             updateButtonLabels()
-            updateStatusText()
-            scheduleHideControls(5000L)
+            scheduleHideControls(8000L)
         }
-        bar.addView(dimDown, chipLp())
+        row2.addView(modeBtn, chipLp())
 
-        brightnessBtn = makeChipButton("") {
-            val enableAuto = !prefs.autoBrightnessEnabled
-            if (enableAuto) {
-                prefs.autoBrightnessEnabled = true
-                ambientLightController?.start()
-            } else {
-                prefs.brightness = getEffectiveBrightness()
-                prefs.autoBrightnessEnabled = false
-                ambientLightController?.stop()
-            }
-            applyBrightness()
-            updateButtonLabels()
-            updateStatusText()
-            scheduleHideControls(5000L)
-        }
-        bar.addView(brightnessBtn, chipLp())
-
-        val dimUp = makeChipButton("밝기 +") {
-            if (prefs.autoBrightnessEnabled) {
-                val base = getEffectiveBrightness()
-                prefs.autoBrightnessEnabled = false
-                ambientLightController?.stop()
-                prefs.brightness = base + 0.15f
-            } else {
-                prefs.brightness = prefs.brightness + 0.15f
-            }
-            applyBrightness()
-            updateButtonLabels()
-            updateStatusText()
-            scheduleHideControls(5000L)
-        }
-        bar.addView(dimUp, chipLp())
+        bar.addView(wrapHorizontalScroll(row2))
 
         statusText = TextView(this).apply {
-            setTextColor(Color.rgb(200, 200, 200))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f)
-            setPadding(dp(6), 0, dp(2), 0)
-            maxLines = 3
+            setTextColor(Color.rgb(176, 190, 197))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.6f)
+            setPadding(dp(4), dp(3), dp(4), 0)
+            maxLines = 2
         }
         bar.addView(
             statusText,
-            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         )
 
         return bar
+    }
+
+    private fun wrapHorizontalScroll(content: LinearLayout): HorizontalScrollView {
+        return HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(
+                content,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+    }
+
+    private fun handleGadgetToggleClick() {
+        if (gadgetSwitchBusy) return
+        val toPureAcm = !currentGadget.isPureAcmHud()
+        userRestoredStockInSession = !toPureAcm
+        gadgetSwitchBusy = true
+        updateButtonLabels()
+        scheduleHideControls(10000L)
+        gadgetExecutor.execute {
+            var ok = false
+            var id = currentGadget
+            var errMsg: String? = null
+            try {
+                val res = if (toPureAcm) {
+                    UsbAccessoryLink.switchToPureAcmGadgetViaRoot()
+                } else {
+                    UsbAccessoryLink.restoreStockGadgetViaRoot()
+                }
+                ok = res.first
+                id = res.second
+                currentGadget = id
+            } catch (t: Throwable) {
+                errMsg = t.message ?: t.javaClass.simpleName
+            } finally {
+                mainHandler.post {
+                    gadgetSwitchBusy = false
+                    lastPureAcmAttemptFailed = toPureAcm && (!ok || errMsg != null)
+                    if (toPureAcm && ok && usbLink?.isManualEnabled() != true) {
+                        usbLink?.setManualEnabled(true)
+                    }
+                    updateGadgetBanner()
+                    updateButtonLabels()
+                    updateStatusText()
+                    val fnStr = id.functions.ifEmpty { "-" }
+                    val cfgfsStr = id.sysUsbConfigfs.ifEmpty { "-" }
+                    val msg = if (errMsg != null) {
+                        "가젯 전환 오류: $errMsg"
+                    } else if (toPureAcm) {
+                        val ipHint = if (id.wlanIp.isNotEmpty()) "${id.wlanIp}:5555" else "172.19.110.168:5555"
+                        if (ok) "1d6b:0104 적용 성공 (fn=$fnStr, cfgfs=$cfgfsStr) · 무선 ADB $ipHint"
+                        else "1d6b:0104 적용 실패 (${id.vidPid}, fn=$fnStr, cfgfs=$cfgfsStr)"
+                    } else {
+                        if (ok) "순정 USB(04e8:6860) 복원 완료 · DR-daemon 재기동"
+                        else "순정 복원 확인 필요 (${id.vidPid}, fn=$fnStr, cfgfs=$cfgfsStr)"
+                    }
+                    Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                    mainHandler.postDelayed({ refreshGadgetIdentityAsync() }, 1200L)
+                }
+            }
+        }
     }
 
     private fun makeChipButton(label: String, onClick: () -> Unit): Button {
@@ -644,19 +919,24 @@ class MainActivity : Activity() {
             text = label
             isAllCaps = false
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.2f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f)
             minWidth = 0
             minimumWidth = 0
-            minHeight = dp(30)
-            minimumHeight = dp(30)
-            setPadding(dp(6), dp(2), dp(6), dp(2))
-            background = GradientDrawable().apply {
-                setColor(Color.rgb(40, 40, 40))
-                setStroke(dp(1), Color.rgb(90, 90, 90))
-                cornerRadius = dp(6).toFloat()
-            }
+            minHeight = dp(28)
+            minimumHeight = dp(28)
+            setPadding(dp(8), dp(2), dp(8), dp(2))
             setOnClickListener { onClick() }
+            styleChip(this, active = false)
         }
+    }
+
+    private fun styleChip(btn: Button, active: Boolean) {
+        btn.background = GradientDrawable().apply {
+            setColor(if (active) Color.parseColor("#2A00E5FF") else Color.rgb(34, 40, 48))
+            setStroke(dp(1), if (active) Color.parseColor("#FF00E5FF") else Color.rgb(72, 86, 98))
+            cornerRadius = dp(6).toFloat()
+        }
+        btn.setTextColor(if (active) Color.parseColor("#FF00E5FF") else Color.WHITE)
     }
 
     private fun chipLp(): LinearLayout.LayoutParams {
@@ -678,8 +958,9 @@ class MainActivity : Activity() {
             updateStatusText()
             controlBar.visibility = View.VISIBLE
             hudView.controlsOverlayOpen = true
-            scheduleHideControls(6000L)
+            scheduleHideControls(10000L)
         }
+        updateGadgetBannerVisibility()
     }
 
     private fun scheduleHideControls(delayMs: Long) {
@@ -688,22 +969,36 @@ class MainActivity : Activity() {
     }
 
     private fun updateButtonLabels() {
-        mirrorBtn.text = if (prefs.mirrorEnabled) "미러: ON" else "정방향"
-        modeBtn.text = if (prefs.cameraViewMode) "모드: CAM" else "모드: HUD"
-        themeBtn.text = "테마: ${HudTheme.fromId(prefs.themeId).shortLabel}"
-        artBtn.text = when (prefs.artDimMode) {
-            HudPrefs.ART_MODE_DIM_DESAT -> "아트: 억제"
-            HudPrefs.ART_MODE_FULL -> "아트: 원본"
-            else -> "아트: 숨김"
+        mirrorHBtn.text = if (prefs.mirrorEnabled) "좌우반전:ON" else "좌우반전:OFF"
+        styleChip(mirrorHBtn, active = prefs.mirrorEnabled)
+        mirrorVBtn.text = if (prefs.mirrorVertical) "상하반전:ON" else "상하반전:OFF"
+        styleChip(mirrorVBtn, active = prefs.mirrorVertical)
+
+        dayNightBtn.text = when (prefs.dayNightMode) {
+            HudPrefs.DAY_NIGHT_FORCE_DAY -> "모드:주간"
+            HudPrefs.DAY_NIGHT_FORCE_NIGHT -> "모드:야간"
+            else -> if (ambientLightController?.isNightMode == true) "자동(야간)" else "자동(주간)"
         }
-        usbRxBtn.text = if (usbLink?.isManualEnabled() == true) "USB: ttyGS0" else "USB: OFF"
+        styleChip(dayNightBtn, active = prefs.dayNightMode != HudPrefs.DAY_NIGHT_AUTO)
+
+        nightBrightBtn.text = "야간 ${(prefs.nightBrightness * 100).toInt()}%"
+        ttcBtn.text = if (prefs.tbtTtcSec >= 45) "임박:1분" else "임박:30초"
+        styleChip(ttcBtn, active = prefs.tbtTtcSec >= 45)
+        tunnelBtn.text = if (prefs.tunnelFastNight) "터널:2.5s" else "터널:5s"
+        styleChip(tunnelBtn, active = prefs.tunnelFastNight)
+        hbmBtn.text = if (prefs.dayHbmMode) "HBM:ON" else "HBM:OFF"
+        styleChip(hbmBtn, active = prefs.dayHbmMode)
+
+        usbRxBtn.text = if (usbLink?.isManualEnabled() == true) "USB:ttyGS0" else "USB:OFF"
+        styleChip(usbRxBtn, active = usbLink?.isManualEnabled() == true)
         gadgetBtn.text = when {
-            gadgetSwitchBusy -> "가젯 전환중..."
-            currentGadget.isPureAcmHud() -> "가젯: ACM(1d6b)"
-            else -> "가젯: 순정(04e8)"
+            gadgetSwitchBusy -> "가젯전환중..."
+            currentGadget.isPureAcmHud() -> "가젯:ACM"
+            else -> "가젯:순정"
         }
-        val pct = (getEffectiveBrightness() * 100).toInt()
-        brightnessBtn.text = if (prefs.autoBrightnessEnabled) "자동 $pct%" else "수동 $pct%"
+        styleChip(gadgetBtn, active = currentGadget.isPureAcmHud())
+        modeBtn.text = if (prefs.cameraViewMode) "CAM:ON" else "CAM모드"
+        styleChip(modeBtn, active = prefs.cameraViewMode)
     }
 
     private fun ensureDefaultAcmAndRxOnStart() {
@@ -802,34 +1097,42 @@ class MainActivity : Activity() {
         }
         gadgetBanner.text = "USB ID: ${g.vidPid} · ${g.product} [$fnLabel | $cfgfsLabel] · $statusTag  |  무선ADB: $adbLabel"
         gadgetBanner.setTextColor(color)
+        updateGadgetBannerVisibility()
+    }
+
+    private fun updateGadgetBannerVisibility() {
+        if (hudView.blankedForSleep) {
+            gadgetBanner.visibility = View.GONE
+            return
+        }
+        val hasError = currentGadget.isGoogleAoaFallback() || lastPureAcmAttemptFailed
+        gadgetBanner.visibility = if (hudView.controlsOverlayOpen || hasError) View.VISIBLE else View.GONE
     }
 
     private fun applyBrightness() {
         if (hudView.blankedForSleep) return
         val lp = window.attributes
-        lp.screenBrightness = getEffectiveBrightness()
-        window.attributes = lp
-    }
-
-    private fun getEffectiveBrightness(): Float {
-        val base = if (prefs.autoBrightnessEnabled && (ambientLightController?.hasReading == true)) {
-            ambientLightController!!.currentBrightness
-        } else {
-            prefs.brightness
-        }
-        val cap = when (lastThermal?.thermalLevel ?: ThermalLevel.NORMAL) {
-            ThermalLevel.CRITICAL -> 0.25f
-            ThermalLevel.CAUTION -> 0.45f
+        // Keep hardware brightness at 100% by default (Day AND Night; Night dims RGB values to 50%).
+        // Remove the old 40C CAUTION -> 0.45f cliff that darkened dashboard daytime visibility.
+        val thermalCap = when (lastThermal?.thermalLevel ?: ThermalLevel.NORMAL) {
+            ThermalLevel.CRITICAL -> 0.75f
+            ThermalLevel.CAUTION -> 1.0f
             ThermalLevel.NORMAL -> 1.0f
         }
-        return base.coerceIn(0.10f, cap)
+        val useHbm = prefs.dayHbmMode && currentNightBlend < 0.5f && thermalCap >= 0.99f
+        lp.screenBrightness = if (useHbm) {
+            WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+        } else {
+            thermalCap
+        }
+        window.attributes = lp
     }
 
     private fun updateStatusText() {
         val stats = lastStats
         val th = lastThermal
         val luxStr = ambientLightController?.let {
-            if (it.hasReading) "${it.lastLux.toInt()}lx"
+            if (it.hasReading) "${it.lastLux.toInt()}lx(med ${it.medianLux.toInt()})"
             else if (it.isAvailable) "조도대기"
             else "센서없음"
         } ?: ""
@@ -843,15 +1146,16 @@ class MainActivity : Activity() {
             usbLink?.isManualEnabled() == true -> "ttyGS0 대기"
             else -> "USB OFF"
         }
-        val line1 = "$linkBadge · ${"%.1f".format(hz)}Hz  Raw:${rawBytes}B  Sync:$syncMatches  CRCerr:$crcErr  RX:$rx  seq:${stats?.lastSeq ?: -1}"
-        val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용 (루팅 필요)" else ""
+        val scenePrefix = if (activeDemoScene != HudDemoScene.LIVE) "화면:${activeDemoScene.label} · " else ""
+        val line1 = "$scenePrefix$linkBadge · ${"%.1f".format(hz)}Hz  Raw:${rawBytes}B  Sync:$syncMatches  CRC:$crcErr  RX:$rx"
+        val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용" else ""
         val line2 = if (th != null) {
             "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"
         } else {
             "배터리 대기 · $luxStr"
         }
         statusText.setTextColor(
-            if (th?.chargeLimitWarning == true) 0xFFFFB74D.toInt() else Color.rgb(200, 200, 200)
+            if (th?.chargeLimitWarning == true) 0xFFFFB74D.toInt() else Color.rgb(176, 190, 197)
         )
         statusText.text = "$line1\n$line2"
     }
