@@ -115,10 +115,11 @@ data class TbtNavInfo(
     val tbtSide: Int = 0,
     val roundaboutExit: Int = 0,
     val roundaboutAngle: Int = 0,
-    val tbtCode: Int = 0
+    val tbtCode: Int = 0,
+    val guideColor: String = ""
 ) {
     val hasActiveGuidance: Boolean
-        get() = direction != TbtDirection.NONE || tbtEv > 0
+        get() = direction != TbtDirection.NONE || ManeuverResolver.isGuidanceEvent(tbtEv)
 }
 
 data class BcwWarningState(
@@ -221,6 +222,8 @@ data class HudUiState(
     val nightBlend: Float = 0f,
     val nightBrightnessRatio: Float = HudColorPalette.DEFAULT_NIGHT_RATIO,
     val filmAttachMode: Boolean = false,
+    val anamorphicRatio: Float = HudPrefs.RATIO_120,
+    val designStyle: HudDesignStyle = HudDesignStyle.GENESIS_SCULPT,
     val tbtTtcSec: Int = 30,
     val mirrorHorizontal: Boolean = true,
     val mirrorVertical: Boolean = false,
@@ -297,6 +300,7 @@ class Gen5WTelemetryAdapter(
     private var lastMediaPopupState: MediaPopupState = EMPTY_MEDIA_POPUP
     private var callPopupUntilMs: Long = -1L
     private var lastCallState: IncomingCallState = IncomingCallState()
+    private val sectionSpeedTracker = SectionSpeedTracker()
 
     fun triggerIncomingCall(callerName: String, phoneNumber: String, nowMs: Long) {
         lastCallState = IncomingCallState(
@@ -340,6 +344,8 @@ class Gen5WTelemetryAdapter(
         staleTimeoutMs: Long = 3000L,
         nightBrightnessRatio: Float = HudColorPalette.DEFAULT_NIGHT_RATIO,
         filmAttachMode: Boolean = false,
+        anamorphicRatio: Float = HudPrefs.RATIO_120,
+        designStyle: HudDesignStyle = HudDesignStyle.GENESIS_SCULPT,
         tbtTtcSec: Int = 30
     ): HudUiState {
         val liveTel = if (telemetry != null && (nowMs - telemetry.receivedAtMs) <= staleTimeoutMs) telemetry else null
@@ -380,6 +386,8 @@ class Gen5WTelemetryAdapter(
             PdwSensorState()
         }
 
+        val hasValidGuidance = liveTel != null &&
+            (liveTel.dir != TbtDirection.NONE || ManeuverResolver.isGuidanceEvent(liveTel.tbtEv))
         val resolvedMode: HudScreenMode
         var summaryFadeAlpha = 1f
         if (gear == GearState.P && tripSummaryStartMs >= 0L && !tripSummaryFinished) {
@@ -397,7 +405,7 @@ class Gen5WTelemetryAdapter(
             summaryFadeAlpha = 0f
         } else if (gear == GearState.R || (speed <= 10 && pdwState.active)) {
             resolvedMode = HudScreenMode.PDW_PARKING
-        } else if (liveTel != null && (liveTel.dir != TbtDirection.NONE || liveTel.tbtEv > 0)) {
+        } else if (hasValidGuidance) {
             resolvedMode = HudScreenMode.NAVIGATION_TBT
         } else {
             resolvedMode = HudScreenMode.FREE_DRIVE
@@ -428,15 +436,43 @@ class Gen5WTelemetryAdapter(
             0f
         }
 
+        val camIsSection = telemetry?.camSection ?: false
+        val camLimit = telemetry?.camLimit ?: 0
+        val camDistM = telemetry?.camDistM ?: 0
+        val explicitSectionAvg = telemetry?.camSectionAvgKmh ?: 0
+        val computedSectionAvg = if (liveTel != null) {
+            sectionSpeedTracker.update(
+                nowMs = nowMs,
+                isSection = camIsSection,
+                camLimit = camLimit,
+                camDistM = camDistM,
+                explicitAvgKmh = explicitSectionAvg,
+                gpsSpeedKmh = liveTel.gpsSpeedKmh,
+                calibratedSpeedKmh = speed,
+                gear = gear
+            )
+        } else {
+            sectionSpeedTracker.update(
+                nowMs = nowMs,
+                isSection = false,
+                camLimit = camLimit,
+                camDistM = camDistM,
+                explicitAvgKmh = explicitSectionAvg,
+                gpsSpeedKmh = null,
+                calibratedSpeedKmh = 0,
+                gear = gear
+            )
+        }
+
         return HudUiState(
             mode = resolvedMode,
             gear = gear,
             speedKmh = speed,
             camera = SpeedCameraInfo(
-                limitKmh = telemetry?.camLimit ?: 0,
-                distM = telemetry?.camDistM ?: 0,
-                isSection = telemetry?.camSection ?: false,
-                sectionAvgKmh = telemetry?.camSectionAvgKmh ?: 0
+                limitKmh = camLimit,
+                distM = camDistM,
+                isSection = camIsSection,
+                sectionAvgKmh = computedSectionAvg
             ),
             roadName = roadName,
             adminArea = adminArea,
@@ -452,7 +488,7 @@ class Gen5WTelemetryAdapter(
                 isIPedal = telemetry?.isIPedal ?: false,
                 autoHold = telemetry?.let { AutoHoldState.parse(it.autoHold) } ?: AutoHoldState.OFF
             ),
-            nav = if (liveTel != null && (liveTel.dir != TbtDirection.NONE || liveTel.tbtEv > 0)) {
+            nav = if (resolvedMode == HudScreenMode.NAVIGATION_TBT && liveTel != null) {
                 TbtNavInfo(
                     direction = liveTel.dir,
                     distanceM = liveTel.distM,
@@ -468,13 +504,14 @@ class Gen5WTelemetryAdapter(
                     tbtSide = liveTel.tbtSide,
                     roundaboutExit = liveTel.tbtExit,
                     roundaboutAngle = liveTel.tbtAngle,
-                    tbtCode = liveTel.tbtCode
+                    tbtCode = liveTel.tbtCode,
+                    guideColor = liveTel.guideColor
                 )
             } else {
-                // Route ended / rerouting: clear TBT arrow immediately to prevent ghosting
+                // Free drive / route ended / rerouting: clear TBT arrow & lanes immediately to prevent ghosting
                 TbtNavInfo()
             },
-            freeDriveLanes = liveTel?.lanes ?: emptyList(),
+            freeDriveLanes = emptyList(),
             bcw = BcwWarningState(
                 leftActive = liveTel?.bcwLeft == true,
                 rightActive = liveTel?.bcwRight == true
@@ -483,19 +520,25 @@ class Gen5WTelemetryAdapter(
             mediaPopup = mediaPopup,
             incomingCall = callPopup,
             pdw = pdwState,
-            tripSummary = TripSummaryState(
-                distanceKm = integratedDistanceKm,
-                durationMin = durationMin,
-                avgEfficiencyKmPerKwh = avgEff,
-                consumedBatteryPct = consumedPct,
-                remainingBatteryPct = curBatt ?: (thermal?.batteryPct ?: 0),
-                remainingRangeKm = telemetry?.evRangeKm ?: 0,
-                fadeAlpha = summaryFadeAlpha
-            ),
+            tripSummary = if (resolvedMode == HudScreenMode.TRIP_SUMMARY) {
+                TripSummaryState(
+                    distanceKm = integratedDistanceKm,
+                    durationMin = durationMin,
+                    avgEfficiencyKmPerKwh = avgEff,
+                    consumedBatteryPct = consumedPct,
+                    remainingBatteryPct = curBatt ?: (thermal?.batteryPct ?: 0),
+                    remainingRangeKm = telemetry?.evRangeKm ?: 0,
+                    fadeAlpha = summaryFadeAlpha
+                )
+            } else {
+                EMPTY_TRIP_SUMMARY
+            },
             isNightMode = nightBlend >= 0.5f,
             nightBlend = nightBlend,
             nightBrightnessRatio = nightBrightnessRatio,
             filmAttachMode = filmAttachMode,
+            anamorphicRatio = HudPrefs.snapAnamorphicRatio(anamorphicRatio),
+            designStyle = designStyle,
             tbtTtcSec = if (tbtTtcSec >= 45) 60 else 30,
             mirrorHorizontal = mirrorHorizontal,
             mirrorVertical = mirrorVertical,
@@ -524,6 +567,7 @@ class Gen5WTelemetryAdapter(
 
     companion object {
         private val EMPTY_MEDIA_POPUP = MediaPopupState()
+        private val EMPTY_TRIP_SUMMARY = TripSummaryState()
         const val MEDIA_POPUP_DURATION_MS = 4000L
         const val CALL_POPUP_DURATION_MS = 3000L
         const val TRIP_SUMMARY_DURATION_MS = 5000L
@@ -534,5 +578,109 @@ class Gen5WTelemetryAdapter(
             if (remaining >= fadeWindowMs) return 1f
             return (remaining.toFloat() / fadeWindowMs.coerceAtLeast(1L)).coerceIn(0f, 1f)
         }
+    }
+}
+
+/**
+ * GPS-first real-time section speed enforcement average speed tracker (pure Kotlin, JUnit-testable).
+ * - Prioritizes fresh GNSS/GPS speed (gps_kmh) when available, falling back seamlessly to calibrated vehicle speed in tunnels.
+ * - Integrates speed over time via trapezoidal rule: avg = totalDistKm / totalTimeHours.
+ * - Preserves internal accumulator across brief (< 4s) signal dropouts while hiding UI immediately when !isSection.
+ * - Resets cleanly on P-gear, speed-limit change, or gate pass jump (e.g. approaching start gate 40m -> full section 4200m).
+ */
+class SectionSpeedTracker {
+    private var active = false
+    private var lastSampleMs = -1L
+    private var lastSpeedKmh = 0.0
+    private var totalTimeSec = 0.0
+    private var totalDistKm = 0.0
+    private var lastCamDistM = 0
+    private var lastCamLimit = 0
+    private var inactiveSinceMs = -1L
+    var usedGps: Boolean = false
+        private set
+
+    fun reset() {
+        active = false
+        lastSampleMs = -1L
+        lastSpeedKmh = 0.0
+        totalTimeSec = 0.0
+        totalDistKm = 0.0
+        lastCamDistM = 0
+        lastCamLimit = 0
+        inactiveSinceMs = -1L
+        usedGps = false
+    }
+
+    fun update(
+        nowMs: Long,
+        isSection: Boolean,
+        camLimit: Int,
+        camDistM: Int,
+        explicitAvgKmh: Int,
+        gpsSpeedKmh: Float?,
+        calibratedSpeedKmh: Int,
+        gear: GearState
+    ): Int {
+        if (gear == GearState.P) {
+            reset()
+            return 0
+        }
+        if (explicitAvgKmh > 0) {
+            return explicitAvgKmh
+        }
+        if (!isSection) {
+            if (active) {
+                if (inactiveSinceMs < 0L) {
+                    inactiveSinceMs = nowMs
+                } else if (nowMs - inactiveSinceMs >= EXIT_GRACE_MS) {
+                    reset()
+                }
+            }
+            return 0
+        }
+
+        inactiveSinceMs = -1L
+        val validGps = gpsSpeedKmh != null && gpsSpeedKmh.isFinite() && gpsSpeedKmh in 0f..260f
+        usedGps = validGps
+        val curSpeed = if (validGps) {
+            gpsSpeedKmh!!.toDouble()
+        } else {
+            calibratedSpeedKmh.coerceIn(0, 260).toDouble()
+        }
+
+        val limitChanged = lastCamLimit > 0 && camLimit > 0 && camLimit != lastCamLimit
+        val gatePassed = lastCamDistM in 1..250 && camDistM > lastCamDistM + 300
+        if (!active || limitChanged || gatePassed) {
+            active = true
+            lastSampleMs = nowMs
+            lastSpeedKmh = curSpeed
+            totalTimeSec = 0.0
+            totalDistKm = 0.0
+            lastCamDistM = camDistM
+            lastCamLimit = camLimit
+            return kotlin.math.round(curSpeed).toInt().coerceIn(0, 399)
+        }
+
+        val dtSec = ((nowMs - lastSampleMs).coerceIn(0L, MAX_SAMPLE_DT_MS)) / 1000.0
+        if (dtSec > 0.0) {
+            totalTimeSec += dtSec
+            totalDistKm += ((lastSpeedKmh + curSpeed) * 0.5) * (dtSec / 3600.0)
+        }
+        lastSampleMs = nowMs
+        lastSpeedKmh = curSpeed
+        if (camDistM > 0) lastCamDistM = camDistM
+        if (camLimit > 0) lastCamLimit = camLimit
+
+        return if (totalTimeSec >= 0.5) {
+            kotlin.math.round(totalDistKm / (totalTimeSec / 3600.0)).toInt().coerceIn(0, 399)
+        } else {
+            kotlin.math.round(curSpeed).toInt().coerceIn(0, 399)
+        }
+    }
+
+    companion object {
+        const val EXIT_GRACE_MS = 4000L
+        private const val MAX_SAMPLE_DT_MS = 3000L
     }
 }

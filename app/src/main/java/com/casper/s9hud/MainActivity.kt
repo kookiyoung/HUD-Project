@@ -14,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
@@ -35,11 +36,15 @@ class MainActivity : Activity() {
     private lateinit var artCache: AlbumArtCache
     private lateinit var gadgetBanner: TextView
     private lateinit var controlBar: LinearLayout
+    private lateinit var alignmentBar: LinearLayout
     private lateinit var statusText: TextView
 
-    // Single control row buttons (Display, Ambient Light, USB/Gadget, CAM)
+    // Single control row buttons (Display, Ambient Light, Ratio/Align, USB/Gadget, CAM)
     private lateinit var mirrorHBtn: Button
     private lateinit var mirrorVBtn: Button
+    private lateinit var ratioBtn: Button
+    private lateinit var styleBtn: Button
+    private lateinit var alignBtn: Button
     private lateinit var dayNightBtn: Button
     private lateinit var nightBrightBtn: Button
     private lateinit var ttcBtn: Button
@@ -48,6 +53,11 @@ class MainActivity : Activity() {
     private lateinit var gadgetBtn: Button
     private lateinit var usbRxBtn: Button
     private lateinit var modeBtn: Button
+
+    // Alignment mode ratio preset buttons
+    private lateinit var preset100Btn: Button
+    private lateinit var preset120Btn: Button
+    private lateinit var preset125Btn: Button
 
     private val telemetryAdapter = Gen5WTelemetryAdapter(NoOpLocationInfoProvider)
     private val adapterLock = Any()
@@ -124,7 +134,7 @@ class MainActivity : Activity() {
             val lastT = hudView.getLastTelemetry()
             val needUiPush = activeDemoScene != HudDemoScene.LIVE ||
                 lastT == null ||
-                (nowMs - lastT.receivedAtMs) > 1000L ||
+                (nowMs - lastT.receivedAtMs) > 2000L ||
                 GearState.parse(lastT.gear) == GearState.P
             if (needUiPush) {
                 pushCurrentUiState(nowMs)
@@ -224,6 +234,16 @@ class MainActivity : Activity() {
         }
         root.addView(controlBar, barLp)
 
+        alignmentBar = buildAlignmentPresetBar()
+        val alignLp = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            FrameLayout.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+        ).apply {
+            bottomMargin = dp(18)
+        }
+        root.addView(alignmentBar, alignLp)
+
         setContentView(root)
         applyInitialDayNightState()
         applyBrightness()
@@ -231,8 +251,9 @@ class MainActivity : Activity() {
         updateButtonLabels()
         updateStatusText()
         refreshGadgetIdentityAsync()
-        hudView.controlsOverlayOpen = true
         updateGadgetBannerVisibility()
+        updateAlignmentBarVisibility()
+        hudView.controlsOverlayOpen = true
         scheduleHideControls(8000L)
 
         skipAutoAcm = intent?.getBooleanExtra("skip_auto_acm", false) == true
@@ -298,6 +319,23 @@ class MainActivity : Activity() {
         }
         if (intent.hasExtra("cam_mode")) {
             prefs.cameraViewMode = intent.getBooleanExtra("cam_mode", prefs.cameraViewMode)
+            changed = true
+        }
+        if (intent.hasExtra("show_media")) {
+            simMediaOverride = intent.getBooleanExtra("show_media", false)
+            simMediaUntilMs = -1L
+            changed = true
+        }
+        if (intent.hasExtra("ratio")) {
+            prefs.anamorphicRatio = intent.getFloatExtra("ratio", prefs.anamorphicRatio)
+            changed = true
+        }
+        if (intent.hasExtra("design_style")) {
+            prefs.designStyle = intent.getIntExtra("design_style", prefs.designStyle)
+            changed = true
+        }
+        if (intent.hasExtra("film_mode")) {
+            filmAttachMode = intent.getBooleanExtra("film_mode", false)
             changed = true
         }
         if (intent.hasExtra("demo_scene")) {
@@ -509,6 +547,9 @@ class MainActivity : Activity() {
         cfg.tbtTtcSec?.let {
             prefs.tbtTtcSec = if (it >= 45) 60 else 30
         }
+        cfg.designStyle?.let {
+            prefs.designStyle = it.coerceIn(0, 4)
+        }
         cfg.tunnelFast?.let {
             prefs.tunnelFastNight = it
             ambientLightController?.tunnelFastNight = it
@@ -531,11 +572,12 @@ class MainActivity : Activity() {
         }
         cfg.filmAttachMode?.let {
             filmAttachMode = it
+            updateAlignmentBarVisibility()
         }
         applyBrightness()
         updateButtonLabels()
         updateStatusText()
-        pushCurrentUiState(SystemClock.elapsedRealtime())
+        pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
         Log.i(TAG, "Applied Gen5W remote HUD config v${cfg.version}")
     }
 
@@ -544,7 +586,12 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(popupTickRunnable, 80L)
     }
 
-    private fun pushLiveUiStateDirect(telemetry: TelemetryData?, media: MediaData?, nowMs: Long) {
+    private fun pushLiveUiStateDirect(
+        telemetry: TelemetryData?,
+        media: MediaData?,
+        nowMs: Long,
+        forceImmediate: Boolean = false
+    ) {
         if (!this::hudView.isInitialized) return
         val state = synchronized(adapterLock) {
             telemetryAdapter.adapt(
@@ -559,16 +606,18 @@ class MainActivity : Activity() {
                 pixelShiftY = hudView.getPixelShiftY(),
                 nightBrightnessRatio = prefs.nightBrightness,
                 filmAttachMode = filmAttachMode,
+                anamorphicRatio = prefs.anamorphicRatio,
+                designStyle = prefs.getDesignStyleEnum(),
                 tbtTtcSec = prefs.tbtTtcSec
             )
         }
-        hudView.updateUiState(state)
+        hudView.updateUiState(state, forceImmediate = forceImmediate)
     }
 
-    private fun pushCurrentUiState(nowMs: Long) {
+    private fun pushCurrentUiState(nowMs: Long, forceImmediate: Boolean = false) {
         if (!this::hudView.isInitialized) return
         if (activeDemoScene == HudDemoScene.LIVE) {
-            pushLiveUiStateDirect(hudView.getLastTelemetry(), hudView.getLastMedia(), nowMs)
+            pushLiveUiStateDirect(hudView.getLastTelemetry(), hudView.getLastMedia(), nowMs, forceImmediate)
             return
         }
         val shiftX = hudView.getPixelShiftX()
@@ -625,10 +674,12 @@ class MainActivity : Activity() {
             ).copy(
                 nightBrightnessRatio = prefs.nightBrightness,
                 filmAttachMode = filmAttachMode,
+                anamorphicRatio = prefs.anamorphicRatio,
+                designStyle = prefs.getDesignStyleEnum(),
                 tbtTtcSec = prefs.tbtTtcSec
             )
         }
-        hudView.updateUiState(state)
+        hudView.updateUiState(state, forceImmediate = forceImmediate)
     }
 
     private fun registerPowerEvents() {
@@ -771,11 +822,45 @@ class MainActivity : Activity() {
         mirrorVBtn = makeChipButton("") {
             prefs.mirrorVertical = !prefs.mirrorVertical
             hudView.mirrorVertical = prefs.mirrorVertical
-            pushCurrentUiState(SystemClock.elapsedRealtime())
+            pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
             updateButtonLabels()
             scheduleHideControls(8000L)
         }
         row2.addView(mirrorVBtn, chipLp())
+
+        ratioBtn = makeChipButton("") {
+            val next = when {
+                prefs.anamorphicRatio < 1.10f -> HudPrefs.RATIO_120
+                prefs.anamorphicRatio < 1.225f -> HudPrefs.RATIO_125
+                else -> HudPrefs.RATIO_100
+            }
+            selectAnamorphicRatio(next)
+            scheduleHideControls(8000L)
+        }
+        row2.addView(ratioBtn, chipLp())
+
+        styleBtn = makeChipButton("") {
+            val nextStyle = prefs.getDesignStyleEnum().next()
+            prefs.designStyle = nextStyle.id
+            updateButtonLabels()
+            updateStatusText()
+            pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
+            scheduleHideControls(8000L)
+        }
+        row2.addView(styleBtn, chipLp())
+
+        alignBtn = makeChipButton("") {
+            filmAttachMode = !filmAttachMode
+            if (filmAttachMode) {
+                mainHandler.removeCallbacks(hideControlsRunnable)
+                controlBar.visibility = View.GONE
+                hudView.controlsOverlayOpen = false
+            }
+            updateAlignmentBarVisibility()
+            updateButtonLabels()
+            pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
+        }
+        row2.addView(alignBtn, chipLp())
 
         dayNightBtn = makeChipButton("") {
             val next = (prefs.dayNightMode + 1) % 3
@@ -871,6 +956,47 @@ class MainActivity : Activity() {
         )
 
         return bar
+    }
+
+    private fun buildAlignmentPresetBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E60D1218"))
+                setStroke(dp(1), 0xFF00FF66.toInt())
+                cornerRadius = dp(10).toFloat()
+            }
+        }
+        preset100Btn = makeChipButton("1.00x (원본)") { selectAnamorphicRatio(HudPrefs.RATIO_100) }
+        preset120Btn = makeChipButton("1.20x (6:5)") { selectAnamorphicRatio(HudPrefs.RATIO_120) }
+        preset125Btn = makeChipButton("1.25x (5:4)") { selectAnamorphicRatio(HudPrefs.RATIO_125) }
+        val closeBtn = makeChipButton("정렬 닫기") {
+            filmAttachMode = false
+            updateAlignmentBarVisibility()
+            updateButtonLabels()
+            pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
+        }
+        bar.addView(preset100Btn, chipLp())
+        bar.addView(preset120Btn, chipLp())
+        bar.addView(preset125Btn, chipLp())
+        bar.addView(closeBtn)
+        return bar
+    }
+
+    private fun selectAnamorphicRatio(ratio: Float) {
+        prefs.anamorphicRatio = ratio
+        updateButtonLabels()
+        updateStatusText()
+        pushCurrentUiState(SystemClock.elapsedRealtime(), forceImmediate = true)
+    }
+
+    private fun updateAlignmentBarVisibility() {
+        if (!this::alignmentBar.isInitialized) return
+        alignmentBar.visibility = if (filmAttachMode && !hudView.blankedForSleep) View.VISIBLE else View.GONE
+        updateGadgetBannerVisibility()
     }
 
     private fun wrapHorizontalScroll(content: LinearLayout): HorizontalScrollView {
@@ -997,6 +1123,21 @@ class MainActivity : Activity() {
         styleChip(mirrorHBtn, active = prefs.mirrorEnabled)
         mirrorVBtn.text = if (prefs.mirrorVertical) "상하반전:ON" else "상하반전:OFF"
         styleChip(mirrorVBtn, active = prefs.mirrorVertical)
+
+        val curRatio = HudPrefs.snapAnamorphicRatio(prefs.anamorphicRatio)
+        ratioBtn.text = "비율:${"%.2f".format(curRatio)}x"
+        styleChip(ratioBtn, active = curRatio > 1.05f)
+        val curStyle = prefs.getDesignStyleEnum()
+        styleBtn.text = curStyle.chipLabel
+        styleChip(styleBtn, active = curStyle != HudDesignStyle.CLASSIC)
+        alignBtn.text = if (filmAttachMode) "정렬:ON" else "정렬격자"
+        styleChip(alignBtn, active = filmAttachMode)
+
+        if (this::preset100Btn.isInitialized) {
+            styleChip(preset100Btn, active = curRatio < 1.10f)
+            styleChip(preset120Btn, active = curRatio in 1.10f..1.225f)
+            styleChip(preset125Btn, active = curRatio > 1.225f)
+        }
 
         dayNightBtn.text = when (prefs.dayNightMode) {
             HudPrefs.DAY_NIGHT_FORCE_DAY -> "모드:주간"
@@ -1125,7 +1266,7 @@ class MainActivity : Activity() {
     }
 
     private fun updateGadgetBannerVisibility() {
-        if (hudView.blankedForSleep) {
+        if (hudView.blankedForSleep || filmAttachMode) {
             gadgetBanner.visibility = View.GONE
             return
         }
@@ -1143,13 +1284,28 @@ class MainActivity : Activity() {
             ThermalLevel.CAUTION -> 1.0f
             ThermalLevel.NORMAL -> 1.0f
         }
-        val useHbm = prefs.dayHbmMode && currentNightBlend < 0.5f && thermalCap >= 0.99f
+        val useHbm = prefs.dayHbmMode &&
+            currentNightBlend < 0.5f &&
+            thermalCap >= 0.99f &&
+            isSystemAutoBrightnessEnabled()
         lp.screenBrightness = if (useHbm) {
             WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
         } else {
             thermalCap
         }
         window.attributes = lp
+    }
+
+    private fun isSystemAutoBrightnessEnabled(): Boolean {
+        return try {
+            Settings.System.getInt(
+                contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS_MODE,
+                Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL
+            ) == Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun updateStatusText() {
@@ -1171,7 +1327,14 @@ class MainActivity : Activity() {
             else -> "USB OFF"
         }
         val scenePrefix = if (activeDemoScene != HudDemoScene.LIVE) "화면:${activeDemoScene.label} · " else ""
-        val line1 = "$scenePrefix$linkBadge · ${"%.1f".format(hz)}Hz  Raw:${rawBytes}B  Sync:$syncMatches  CRC:$crcErr  RX:$rx"
+        val resW = hudView.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+        val resH = hudView.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+        val ratioLabel = "${"%.2f".format(HudPrefs.snapAnamorphicRatio(prefs.anamorphicRatio))}x"
+        val styleLabel = prefs.getDesignStyleEnum().chipLabel
+        val drawFps = hudView.getActualRenderFps()
+        val drawStr = if (drawFps <= 0.05f) "Idle" else "${"%.1f".format(drawFps)}fps"
+        val skips = hudView.dirtySkipCount
+        val line1 = "$scenePrefix$resW×$resH ($ratioLabel·$styleLabel) · Draw:$drawStr(skip:$skips) · RX:${"%.1f".format(hz)}Hz · $linkBadge (Raw:${rawBytes}B Sync:$syncMatches CRC:$crcErr RX:$rx)"
         val warnSuffix = if (th?.chargeLimitWarning == true) " · ⚠ 충전 제한 미적용" else ""
         val line2 = if (th != null) {
             "${th.batteryPct}% · ${"%.1f".format(th.tempC)}°C (${th.thermalLevel.name}) · $luxStr · ${th.accStatusSummary}$warnSuffix"

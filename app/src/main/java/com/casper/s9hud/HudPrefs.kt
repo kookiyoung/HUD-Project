@@ -46,6 +46,12 @@ class HudPrefs(context: Context) {
     @Volatile
     private var _lastRemoteCfgVer: Int
 
+    @Volatile
+    private var _anamorphicRatio: Float
+
+    @Volatile
+    private var _designStyle: Int
+
     init {
         _mirrorEnabled = prefs.getBoolean(KEY_MIRROR, true) // Windshield reflection default ON
         _mirrorVertical = prefs.getBoolean(KEY_MIRROR_VERTICAL, false)
@@ -61,7 +67,7 @@ class HudPrefs(context: Context) {
             _nightBrightness = if (v < 0.30f) HudColorPalette.DEFAULT_NIGHT_RATIO else v.coerceIn(0.30f, 0.90f)
         }
         _tbtTtcSec = if (prefs.getInt(KEY_TBT_TTC_SEC, 30) >= 45) 60 else 30
-        _dayHbmMode = prefs.getBoolean(KEY_DAY_HBM_MODE, false)
+        _dayHbmMode = prefs.getBoolean(KEY_DAY_HBM_MODE, true)
         _tunnelFastNight = prefs.getBoolean(KEY_TUNNEL_FAST_NIGHT, true)
         _autoBrightnessEnabled = prefs.getBoolean(KEY_AUTO_BRIGHTNESS, true)
         _themeId = prefs.getInt(KEY_THEME_ID, 0).coerceIn(0, 3)
@@ -69,6 +75,8 @@ class HudPrefs(context: Context) {
         _autoSleepOnUnplug = prefs.getBoolean(KEY_AUTO_SLEEP, true)
         _unplugSleepDelaySec = prefs.getInt(KEY_UNPLUG_DELAY_SEC, 15).coerceIn(5, 120)
         _lastRemoteCfgVer = prefs.getInt(KEY_LAST_REMOTE_CFG_VER, 0).coerceAtLeast(0)
+        _anamorphicRatio = snapAnamorphicRatio(prefs.getFloat(KEY_ANAMORPHIC_RATIO, RATIO_120))
+        _designStyle = prefs.getInt(KEY_DESIGN_STYLE, HudDesignStyle.DEFAULT_ID).coerceIn(0, 4)
     }
 
     var mirrorEnabled: Boolean
@@ -184,6 +192,26 @@ class HudPrefs(context: Context) {
             prefs.edit().putInt(KEY_LAST_REMOTE_CFG_VER, v).apply()
         }
 
+    var anamorphicRatio: Float
+        get() = _anamorphicRatio
+        set(value) {
+            val v = snapAnamorphicRatio(value)
+            if (_anamorphicRatio == v) return
+            _anamorphicRatio = v
+            prefs.edit().putFloat(KEY_ANAMORPHIC_RATIO, v).apply()
+        }
+
+    var designStyle: Int
+        get() = _designStyle
+        set(value) {
+            val v = value.coerceIn(0, 4)
+            if (_designStyle == v) return
+            _designStyle = v
+            prefs.edit().putInt(KEY_DESIGN_STYLE, v).apply()
+        }
+
+    fun getDesignStyleEnum(): HudDesignStyle = HudDesignStyle.fromId(_designStyle)
+
     companion object {
         const val PREFS_NAME = "casper_s9_hud_prefs"
         const val KEY_MIRROR = "mirror_enabled"
@@ -200,9 +228,31 @@ class HudPrefs(context: Context) {
         const val KEY_AUTO_SLEEP = "auto_sleep_on_unplug"
         const val KEY_UNPLUG_DELAY_SEC = "unplug_sleep_delay_sec"
         const val KEY_LAST_REMOTE_CFG_VER = "last_remote_cfg_ver"
+        const val KEY_ANAMORPHIC_RATIO = "anamorphic_ratio"
+        const val KEY_DESIGN_STYLE = "design_style"
+
+        const val RATIO_100 = 1.00f
+        const val RATIO_120 = 1.20f
+        const val RATIO_125 = 1.25f
 
         const val DAY_NIGHT_AUTO = 0
         const val DAY_NIGHT_FORCE_DAY = 1
         const val DAY_NIGHT_FORCE_NIGHT = 2
+
+        fun snapAnamorphicRatio(v: Float): Float {
+            return when {
+                !v.isFinite() || v < 1.10f -> RATIO_100
+                v < 1.225f -> RATIO_120
+                else -> RATIO_125
+            }
+        }
+
+        fun formatAnamorphicLabel(v: Float): String {
+            return when (snapAnamorphicRatio(v)) {
+                RATIO_100 -> "1.00x"
+                RATIO_125 -> "1.25x (5:4)"
+                else -> "1.20x (6:5)"
+            }
+        }
     }
 }

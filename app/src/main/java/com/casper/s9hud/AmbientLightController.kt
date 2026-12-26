@@ -315,11 +315,17 @@ class AmbientLightController(
         }
 
         val startBlend = nightBlend
+        var lastEmitMs = 0L
         transitionAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = TRANSITION_DURATION_MS
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
                 val f = anim.animatedValue as Float
+                val nowMs = SystemClock.elapsedRealtime()
+                if (f < 0.999f && lastEmitMs > 0L && (nowMs - lastEmitMs) < 180L) {
+                    return@addUpdateListener
+                }
+                lastEmitMs = nowMs
                 nightBlend = startBlend + (targetBlend - startBlend) * f
                 currentBrightness = MAX_BRIGHTNESS
                 onBrightnessChanged(lastLux.coerceAtLeast(0f), MAX_BRIGHTNESS)

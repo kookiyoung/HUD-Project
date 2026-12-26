@@ -18,6 +18,7 @@ enum class HudDemoScene(val label: String) {
     ROUNDABOUT_ANGLE("회전:각도"),
     ROUNDABOUT_EXIT("회전:출구"),
     OFF_RAMP("진출로"),
+    OFF_RAMP_50M("진출:50m"),
     FORK("분기점"),
     SHARP_TURN("급회전"),
     MERGE("합류"),
@@ -95,6 +96,8 @@ object HudDebugSimulator {
                 nav = TbtNavInfo(
                     direction = TbtDirection.LEFT,
                     distanceM = 300,
+                    nextDir = TbtDirection.RIGHT,
+                    nextDistM = 520,
                     crossroadName = "흑석사거리",
                     lanes = listOf(
                         LaneInfo(listOf("LEFT"), true),
@@ -237,9 +240,12 @@ object HudDebugSimulator {
                 nav = TbtNavInfo(
                     direction = TbtDirection.SLIGHT_RIGHT,
                     distanceM = 260,
-                    crossroadName = "양재IC 방면",
+                    nextDir = TbtDirection.RIGHT,
+                    nextDistM = 480,
+                    crossroadName = "양재IC 방면 (분홍색 유도선)",
                     tbtEv = 8,
                     tbtSide = 2,
+                    guideColor = "PINK",
                     lanes = listOf(
                         LaneInfo(listOf("STRAIGHT"), false),
                         LaneInfo(listOf("STRAIGHT"), false),
@@ -248,6 +254,34 @@ object HudDebugSimulator {
                     ),
                     etaText = "14:40",
                     totalRemainDistM = 14200
+                ),
+                isDebugSimulation = true
+            )
+
+            HudDemoScene.OFF_RAMP_50M -> HudUiState(
+                mode = HudScreenMode.NAVIGATION_TBT,
+                gear = GearState.D,
+                speedKmh = 68,
+                camera = SpeedCameraInfo(limitKmh = 80, distM = 190),
+                adas = AdasInfo(sccActive = true, sccSetSpeedKmh = 70, lfaActive = true),
+                ev = EvStatusInfo(batteryPct = 75, rangeKm = 236, regenLevel = 2),
+                nav = TbtNavInfo(
+                    direction = TbtDirection.SLIGHT_RIGHT,
+                    distanceM = 40,
+                    nextDir = TbtDirection.STRAIGHT,
+                    nextDistM = 600,
+                    crossroadName = "양재IC 진출 (녹색 유도선)",
+                    tbtEv = 8,
+                    tbtSide = 2,
+                    guideColor = "GREEN",
+                    lanes = listOf(
+                        LaneInfo(listOf("STRAIGHT"), false),
+                        LaneInfo(listOf("STRAIGHT"), false),
+                        LaneInfo(listOf("STRAIGHT"), false),
+                        LaneInfo(listOf("SLIGHT_RIGHT"), true)
+                    ),
+                    etaText = "14:40",
+                    totalRemainDistM = 13900
                 ),
                 isDebugSimulation = true
             )
@@ -262,9 +296,12 @@ object HudDebugSimulator {
                 nav = TbtNavInfo(
                     direction = TbtDirection.SLIGHT_LEFT,
                     distanceM = 90,
-                    crossroadName = "과천대로 분기",
+                    nextDir = TbtDirection.SLIGHT_RIGHT,
+                    nextDistM = 750,
+                    crossroadName = "과천대로 분기 (하늘색 유도선)",
                     tbtEv = 9,
                     tbtSide = 1,
+                    guideColor = "SKY",
                     lanes = listOf(
                         LaneInfo(listOf("SLIGHT_LEFT"), true),
                         LaneInfo(listOf("SLIGHT_LEFT"), true),

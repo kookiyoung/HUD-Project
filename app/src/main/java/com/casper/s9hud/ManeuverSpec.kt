@@ -68,6 +68,10 @@ object ManeuverResolver {
     private const val SIDE_LEFT = 1
     private const val SIDE_RIGHT = 2
 
+    fun isGuidanceEvent(ev: Int): Boolean {
+        return ev in 1..14 || ev == 16 || ev == 17 || ev == 19
+    }
+
     private val NEGATIVE_CONTEXT_WORDS = arrayOf(
         "지나", "통과 후", "방면", "앞", "입구", "옆길", "측도",
         "아래", "밑", "하부", "금지", "하지 마", "사거리", "삼거리", "교차로"

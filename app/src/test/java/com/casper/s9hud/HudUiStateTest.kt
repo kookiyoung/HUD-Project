@@ -14,9 +14,9 @@ class HudUiStateTest {
         assertEquals(0xFFFFFFFF.toInt(), HudColorPalette.DAY.primary)
         assertEquals(0xFF76FF03.toInt(), HudColorPalette.DAY.accent)
         assertEquals(0xFFE8F0F5.toInt(), HudColorPalette.DAY.secondary)
-        assertEquals(0xFF607D8B.toInt(), HudColorPalette.DAY.inactiveLane)
+        assertEquals(0xFFCFD8DC.toInt(), HudColorPalette.DAY.inactiveLane)
         assertEquals(0xFF00FF66.toInt(), HudColorPalette.DAY.activeGreen)
-        assertEquals(0xFFFFC400.toInt(), HudColorPalette.DAY.cautionAmber)
+        assertEquals(0xFFFFBF00.toInt(), HudColorPalette.DAY.cautionAmber)
         assertEquals(0xFFFF2A2A.toInt(), HudColorPalette.DAY.dangerRed)
         assertEquals(0xFF37474F.toInt(), HudColorPalette.DAY.divider)
 
@@ -429,10 +429,161 @@ class HudUiStateTest {
             nightBrightnessRatio = 0.50f, filmAttachMode = true
         )
         assertEquals(HudScreenMode.FREE_DRIVE, state.mode)
-        assertEquals(2, state.freeDriveLanes.size)
-        assertTrue(state.freeDriveLanes[0].recommended)
+        assertTrue(state.freeDriveLanes.isEmpty())
+        assertTrue(state.nav.lanes.isEmpty())
         assertTrue(state.filmAttachMode)
         assertEquals(0.50f, state.nightBrightnessRatio, 0.001f)
+    }
+
+    @Test
+    fun telemetryAdapter_ignoresInvalidTbtEventsDuringFreeDrive() {
+        val adapter = Gen5WTelemetryAdapter()
+        val strayTel = TelemetryData(
+            seq = 10L, speedKmh = 42, dir = TbtDirection.NONE, distM = 0,
+            camLimit = 50, camDistM = 0, camSection = false, receivedAtMs = 1000L,
+            lanes = listOf(LaneInfo(listOf("STRAIGHT"), true)),
+            tbtEv = 15 // Non-guidance AA enum
+        )
+        val st15 = adapter.adapt(strayTel, null, null, 1100L, 0f, false, false, 0f, 0f)
+        assertEquals(HudScreenMode.FREE_DRIVE, st15.mode)
+        assertTrue(st15.nav.lanes.isEmpty())
+
+        val st18 = adapter.adapt(strayTel.copy(seq = 11L, tbtEv = 18), null, null, 1200L, 0f, false, false, 0f, 0f)
+        assertEquals(HudScreenMode.FREE_DRIVE, st18.mode)
+        assertFalse(st18.nav.hasActiveGuidance)
+    }
+
+    @Test
+    fun lanePresetMatcher_matchesCarpetsRampsForksAndProximityStages() {
+        // Regular 4-lane turn -> 2.5D perspective carpet
+        val turnNav = TbtNavInfo(
+            direction = TbtDirection.LEFT,
+            distanceM = 300,
+            lanes = listOf(
+                LaneInfo(listOf("LEFT"), true),
+                LaneInfo(listOf("LEFT"), true),
+                LaneInfo(listOf("STRAIGHT"), false),
+                LaneInfo(listOf("STRAIGHT"), false)
+            ),
+            tbtEv = 4,
+            tbtSide = 1
+        )
+        val turnPlan = LanePresetMatcher.match(turnNav, ManeuverResolver.resolve(turnNav))
+        assertEquals(LaneVisualPreset.PERSPECTIVE_CARPET, turnPlan.preset)
+        assertEquals(listOf(0, 1), turnPlan.activeLaneIndices)
+        assertEquals(1, turnPlan.exitStage)
+        assertFalse(turnPlan.isImminentAmber)
+
+        // OFF_RAMP_RIGHT + right recommended lane -> EXIT_RIGHT_CURVE
+        val offRightNav = TbtNavInfo(
+            direction = TbtDirection.SLIGHT_RIGHT,
+            distanceM = 180,
+            lanes = listOf(
+                LaneInfo(listOf("STRAIGHT"), false),
+                LaneInfo(listOf("STRAIGHT"), false),
+                LaneInfo(listOf("STRAIGHT"), false),
+                LaneInfo(listOf("SLIGHT_RIGHT"), true)
+            ),
+            tbtEv = 8,
+            tbtSide = 2
+        )
+        val offRightPlan = LanePresetMatcher.match(offRightNav, ManeuverResolver.resolve(offRightNav))
+        assertEquals(LaneVisualPreset.EXIT_RIGHT_CURVE, offRightPlan.preset)
+        assertEquals(2, offRightPlan.exitStage)
+        assertTrue(offRightPlan.isImminentAmber)
+
+        // FORK_LEFT + left recommended lane -> EXIT_LEFT_CURVE at <=50m stage 3
+        val forkLeftNav = TbtNavInfo(
+            direction = TbtDirection.SLIGHT_LEFT,
+            distanceM = 40,
+            lanes = listOf(
+                LaneInfo(listOf("SLIGHT_LEFT"), true),
+                LaneInfo(listOf("STRAIGHT"), false),
+                LaneInfo(listOf("STRAIGHT"), false)
+            ),
+            tbtEv = 9,
+            tbtSide = 1
+        )
+        val forkLeftPlan = LanePresetMatcher.match(forkLeftNav, ManeuverResolver.resolve(forkLeftNav))
+        assertEquals(LaneVisualPreset.EXIT_LEFT_CURVE, forkLeftPlan.preset)
+        assertEquals(3, forkLeftPlan.exitStage)
+        assertEquals(1.0f, forkLeftPlan.progressFraction, 0.001f)
+        assertTrue(forkLeftPlan.isImminentAmber)
+
+        // Proximity gating: hide lanes/branch presets far from intersection (>500m or 0m)
+        assertFalse(LanePresetMatcher.shouldShow(turnNav.copy(distanceM = 0), ManeuverResolver.resolve(turnNav)))
+        assertFalse(LanePresetMatcher.shouldShow(turnNav.copy(distanceM = 600), ManeuverResolver.resolve(turnNav)))
+        assertTrue(LanePresetMatcher.shouldShow(turnNav.copy(distanceM = 450), ManeuverResolver.resolve(turnNav)))
+
+        // Between 401..500m: show perspective carpet preview (no curved exit preset yet)
+        val farOffRamp = offRightNav.copy(distanceM = 450)
+        assertTrue(LanePresetMatcher.shouldShow(farOffRamp, ManeuverResolver.resolve(farOffRamp)))
+        assertEquals(LaneVisualPreset.PERSPECTIVE_CARPET, LanePresetMatcher.match(farOffRamp, ManeuverResolver.resolve(farOffRamp)).preset)
+
+        // OFF_RAMP without lane data: hidden at 450m, visible at 350m
+        val noLaneOffRamp = offRightNav.copy(lanes = emptyList(), distanceM = 450)
+        assertFalse(LanePresetMatcher.shouldShow(noLaneOffRamp, ManeuverResolver.resolve(noLaneOffRamp)))
+        assertTrue(LanePresetMatcher.shouldShow(noLaneOffRamp.copy(distanceM = 350), ManeuverResolver.resolve(noLaneOffRamp.copy(distanceM = 350))))
+
+        // Proximity progression monotonic: 500m < 300m < 150m < 40m
+        val p500 = LanePresetMatcher.computeExitProximity(500)
+        val p300 = LanePresetMatcher.computeExitProximity(300)
+        val p150 = LanePresetMatcher.computeExitProximity(150)
+        val p40 = LanePresetMatcher.computeExitProximity(40)
+        assertTrue(p500.second < p300.second && p300.second < p150.second && p150.second < p40.second)
+        assertFalse(p300.third)
+        assertTrue(p150.third)
+        assertTrue(p40.third)
+    }
+
+    @Test
+    fun roadGuideColorResolver_andAutoFitTextSize_workAccurately() {
+        // Explicit tokens take priority
+        assertEquals(RoadGuideColor.PINK, RoadGuideColorResolver.resolve("PINK", "양재IC"))
+        assertEquals(RoadGuideColor.SKY, RoadGuideColorResolver.resolve("cyan", ""))
+        assertEquals(RoadGuideColor.GREEN, RoadGuideColorResolver.resolve("GREEN", ""))
+        assertEquals(RoadGuideColor.ORANGE, RoadGuideColorResolver.resolve("orange", ""))
+        assertEquals(RoadGuideColor.YELLOW, RoadGuideColorResolver.resolve("YELLOW", ""))
+
+        // Korean text keywords
+        assertEquals(RoadGuideColor.PINK, RoadGuideColorResolver.resolve("", "양재IC 방면 (분홍색 유도선)"))
+        assertEquals(RoadGuideColor.SKY, RoadGuideColorResolver.resolve("", "과천대로 분기 하늘색 유도선"))
+        assertEquals(RoadGuideColor.GREEN, RoadGuideColorResolver.resolve("", "연두색 주행선 진입"))
+        assertEquals(RoadGuideColor.GREEN, RoadGuideColorResolver.resolve("", "녹색 유도선"))
+
+        // Prevent false positives on regular place names
+        assertEquals(RoadGuideColor.NONE, RoadGuideColorResolver.resolve("", "청계천로"))
+        assertEquals(RoadGuideColor.NONE, RoadGuideColorResolver.resolve("", "청담대교 방면"))
+        assertEquals(RoadGuideColor.NONE, RoadGuideColorResolver.resolve("", "녹번역 사거리"))
+        assertEquals(RoadGuideColor.NONE, RoadGuideColorResolver.resolve("", "하늘공원 입구"))
+
+        // LanePresetMatcher carries guideColor
+        val pinkOffRamp = TbtNavInfo(
+            direction = TbtDirection.SLIGHT_RIGHT,
+            distanceM = 240,
+            crossroadName = "양재IC 방면 (분홍색 유도선)",
+            tbtEv = 8,
+            tbtSide = 2
+        )
+        assertEquals(
+            RoadGuideColor.PINK,
+            LanePresetMatcher.match(pinkOffRamp, ManeuverResolver.resolve(pinkOffRamp)).guideColor
+        )
+
+        // Auto-fit text sizing without ellipsis
+        assertEquals(27f, HudRenderers.computeAutoFitTextSize(150f, 200f, 27f, 13.5f), 0.01f)
+        assertEquals(18f, HudRenderers.computeAutoFitTextSize(300f, 200f, 27f, 13.5f), 0.01f)
+        assertEquals(13.5f, HudRenderers.computeAutoFitTextSize(900f, 200f, 27f, 13.5f), 0.01f)
+
+        // Anamorphic ratio presets & even-px stroke snapping
+        assertEquals(1.00f, HudPrefs.snapAnamorphicRatio(1.0f), 0.001f)
+        assertEquals(1.20f, HudPrefs.snapAnamorphicRatio(1.18f), 0.001f)
+        assertEquals(1.25f, HudPrefs.snapAnamorphicRatio(1.26f), 0.001f)
+        assertEquals("1.20x (6:5)", HudPrefs.formatAnamorphicLabel(1.20f))
+        assertEquals("1.25x (5:4)", HudPrefs.formatAnamorphicLabel(1.25f))
+        assertEquals(2f, HudRenderers.snapStrokePx(1.1f, 2), 0.01f)
+        assertEquals(4f, HudRenderers.snapStrokePx(4.3f, 2), 0.01f)
+        assertEquals(6f, HudRenderers.snapStrokePx(5.5f, 4), 0.01f)
     }
 
     @Test
@@ -471,5 +622,190 @@ class HudUiStateTest {
         val (immStopAt80, barStop) = HudRenderers.computeTbtImminent(0, 80, 30)
         assertTrue(immStopAt80)
         assertEquals(300, barStop)
+    }
+
+    @Test
+    fun designStyle_fromIdCycleRemoteParseAdapterAndBezierMath() {
+        assertEquals(HudDesignStyle.CLASSIC, HudDesignStyle.fromId(0))
+        assertEquals(HudDesignStyle.BMW_EDGE, HudDesignStyle.fromId(1))
+        assertEquals(HudDesignStyle.GENESIS_SCULPT, HudDesignStyle.fromId(2))
+        assertEquals(HudDesignStyle.MBUX_AR, HudDesignStyle.fromId(3))
+        assertEquals(HudDesignStyle.CARPLAY_SOFT, HudDesignStyle.fromId(4))
+        assertEquals(HudDesignStyle.GENESIS_SCULPT, HudDesignStyle.fromId(-1))
+        assertEquals(HudDesignStyle.GENESIS_SCULPT, HudDesignStyle.fromId(99))
+        for (st in HudDesignStyle.values()) {
+            assertFalse(st.chipLabel.contains("시안"))
+            assertFalse(st.displayName.contains("시안"))
+            assertTrue(st.chipLabel.contains("모드"))
+            assertTrue(st.displayName.contains("모드"))
+        }
+
+        // Full 5-step cycle: A(1) -> B(2) -> C(3) -> D(4) -> CLASSIC(0) -> A(1)
+        assertEquals(HudDesignStyle.GENESIS_SCULPT, HudDesignStyle.BMW_EDGE.next())
+        assertEquals(HudDesignStyle.MBUX_AR, HudDesignStyle.GENESIS_SCULPT.next())
+        assertEquals(HudDesignStyle.CARPLAY_SOFT, HudDesignStyle.MBUX_AR.next())
+        assertEquals(HudDesignStyle.CLASSIC, HudDesignStyle.CARPLAY_SOFT.next())
+        assertEquals(HudDesignStyle.BMW_EDGE, HudDesignStyle.CLASSIC.next())
+
+        // PacketParser remote design style parsing (ds)
+        val ds3 = PacketParser.parseTelemetry(
+            """{"type":"telemetry","seq":701,"speed_kmh":60,"dir":"NONE","dist_m":0,"cfg":{"v":5,"ds":3}}""",
+            1000L
+        )
+        assertEquals(3, ds3?.remoteConfig?.designStyle)
+
+        val dsClamp = PacketParser.parseTelemetry(
+            """{"type":"telemetry","seq":702,"speed_kmh":60,"dir":"NONE","dist_m":0,"cfg":{"v":6,"ds":99}}""",
+            1020L
+        )
+        assertEquals(4, dsClamp?.remoteConfig?.designStyle)
+
+        val dsMissing = PacketParser.parseTelemetry(
+            """{"type":"telemetry","seq":703,"speed_kmh":60,"dir":"NONE","dist_m":0,"cfg":{"v":7,"mh":1}}""",
+            1040L
+        )
+        assertEquals(null, dsMissing?.remoteConfig?.designStyle)
+
+        // Gen5WTelemetryAdapter propagates designStyle into HudUiState
+        val adapter = Gen5WTelemetryAdapter()
+        val tel = TelemetryData(
+            seq = 1L, speedKmh = 40, dir = TbtDirection.NONE, distM = 0,
+            camLimit = 50, camDistM = 0, camSection = false, receivedAtMs = 1000L
+        )
+        val state = adapter.adapt(
+            tel, null, null, 1100L, 0f, false, false, 0f, 0f,
+            designStyle = HudDesignStyle.MBUX_AR
+        )
+        assertEquals(HudDesignStyle.MBUX_AR, state.designStyle)
+
+        // Pure Kotlin cubic Bezier helpers sanity checks
+        assertEquals(10f, LaneGuidanceRenderer.evalCubic(10f, 20f, 50f, 100f, 0f), 0.001f)
+        assertEquals(100f, LaneGuidanceRenderer.evalCubic(10f, 20f, 50f, 100f, 1f), 0.001f)
+        // Straight upward curve: (0,100) -> (0,0) => tangent angle 0 deg
+        assertEquals(0f, LaneGuidanceRenderer.evalCubicAngleDeg(0f, 100f, 0f, 66f, 0f, 33f, 0f, 0f, 0.5f), 0.01f)
+        // Straight rightward curve: (0,0) -> (100,0) => tangent angle +90 deg
+        assertEquals(90f, LaneGuidanceRenderer.evalCubicAngleDeg(0f, 0f, 33f, 0f, 66f, 0f, 100f, 0f, 0.5f), 0.01f)
+        // Right-turning exit curve should have positive midpoint tangent angle
+        val midAng = LaneGuidanceRenderer.evalCubicAngleDeg(0f, 100f, 5f, 55f, 30f, 30f, 80f, 25f, 0.5f)
+        assertTrue(midAng in 15f..85f)
+        assertTrue(LaneGuidanceRenderer.evalCubicDeriv(0f, 5f, 30f, 80f, 0.5f) > 0f)
+    }
+
+    @Test
+    fun telemetryAdapter_constantSpeedCruiseKeepsUiStateEqualForDirtyCheck() {
+        val adapter = Gen5WTelemetryAdapter()
+        val t1 = TelemetryData(
+            seq = 1L, speedKmh = 60, dir = TbtDirection.NONE, distM = 0,
+            camLimit = 80, camDistM = 0, camSection = false, receivedAtMs = 1000L, gear = "D"
+        )
+        val s1 = adapter.adapt(t1, null, null, 1000L, 0f, false, false, 0f, 0f)
+        val s2 = adapter.adapt(t1.copy(seq = 2L, receivedAtMs = 1200L), null, null, 1200L, 0f, false, false, 0f, 0f)
+        val s3 = adapter.adapt(t1.copy(seq = 3L, receivedAtMs = 1400L), null, null, 1400L, 0f, false, false, 0f, 0f)
+        assertEquals(HudScreenMode.FREE_DRIVE, s1.mode)
+        assertEquals(s1, s2)
+        assertEquals(s2, s3)
+
+        // Switching to P-gear exposes accumulated trip distance in TRIP_SUMMARY
+        val pState = adapter.adapt(t1.copy(seq = 4L, gear = "P", speedKmh = 0, receivedAtMs = 1600L), null, null, 1600L, 0f, false, false, 0f, 0f)
+        assertEquals(HudScreenMode.TRIP_SUMMARY, pState.mode)
+        assertTrue(pState.tripSummary.distanceKm > 0f)
+    }
+
+    @Test
+    fun luxuryDayPalettes_keepWhitePrimaryGreenMaxAndBlendToNight() {
+        val resolved = ResolvedHudColors()
+        val classic = HudColorPalette.dayTokensForStyle(HudDesignStyle.CLASSIC)
+        assertEquals(HudColorPalette.DAY, classic)
+        assertEquals(0xFFFF5E1A.toInt(), HudColorPalette.DAY_BMW_TIFFANY.cautionAmber)
+        assertEquals(0xFFFF5E1A.toInt(), HudColorPalette.DAY_MBUX_BOTTEGA.cautionAmber)
+        assertEquals(0xFFFF5E1A.toInt(), HudColorPalette.NIGHT_BMW_ORANGE_BASE.primary)
+
+        for (style in HudDesignStyle.values()) {
+            val tokens = HudColorPalette.dayTokensForStyle(style)
+            assertEquals(0xFF000000.toInt(), tokens.background)
+            assertEquals(0xFFFFFFFF.toInt(), tokens.primary)
+            val greenChannel = (tokens.activeGreen ushr 8) and 0xFF
+            assertEquals(0xFF, greenChannel)
+            if (style != HudDesignStyle.CLASSIC) {
+                assertTrue(tokens.accent != classic.accent)
+                assertTrue(tokens.dangerRed != classic.dangerRed)
+            }
+            resolved.applyBlend(0f, 0.70f, style)
+            assertEquals(tokens.accent, resolved.accent)
+            assertEquals(tokens.dangerRed, resolved.dangerRed)
+            resolved.applyBlend(1f, 0.70f, style)
+            assertEquals(HudColorPalette.NIGHT.primary, resolved.primary)
+            assertEquals(HudColorPalette.NIGHT.accent, resolved.accent)
+        }
+    }
+
+    @Test
+    fun packetParser_parsesOptionalGpsSpeedKmh() {
+        val withGps = PacketParser.parseTelemetry(
+            """{"type":"telemetry","seq":801,"speed_kmh":60,"gps_kmh":64.5,"dir":"NONE","dist_m":0}""",
+            1000L
+        )
+        assertNotNull(withGps)
+        assertEquals(64.5f, withGps!!.gpsSpeedKmh!!, 0.01f)
+
+        val noGps = PacketParser.parseTelemetry(
+            """{"type":"telemetry","seq":802,"speed_kmh":60,"dir":"NONE","dist_m":0}""",
+            1200L
+        )
+        assertNotNull(noGps)
+        assertEquals(null, noGps!!.gpsSpeedKmh)
+    }
+
+    @Test
+    fun sectionSpeedTracker_prefersGpsFallsBackOnTunnelResetsAtGateAndKeepsDirtyCheck() {
+        val tracker = SectionSpeedTracker()
+
+        // 10s at GPS 80 km/h + 10s at GPS 100 km/h (vehicle reads lower 76/95 -> GPS must win)
+        var t = 0L
+        tracker.update(t, true, 90, 4000, 0, 80f, 76, GearState.D)
+        assertTrue(tracker.usedGps)
+        repeat(10) {
+            t += 1000L
+            tracker.update(t, true, 90, 4000 - (it + 1) * 20, 0, 80f, 76, GearState.D)
+        }
+        repeat(10) {
+            t += 1000L
+            val spd = if (it == 0) 100f else 100f
+            tracker.update(t, true, 90, 3800 - (it + 1) * 25, 0, spd, 95, GearState.D)
+        }
+        val avgBeforeTunnel = tracker.update(t, true, 90, 3500, 0, 100f, 95, GearState.D)
+        assertTrue("Expected ~90 km/h avg, got $avgBeforeTunnel", avgBeforeTunnel in 89..91)
+
+        // Tunnel fallback when GPS disappears
+        t += 1000L
+        val avgInTunnel = tracker.update(t, true, 90, 3400, 0, null, 88, GearState.D)
+        assertFalse(tracker.usedGps)
+        assertTrue(avgInTunnel in 88..91)
+
+        // Brief 1s dropout hides display (returns 0) but keeps accumulator alive
+        assertEquals(0, tracker.update(t + 1000L, false, 90, 3300, 0, 90f, 88, GearState.D))
+        val resumed = tracker.update(t + 2000L, true, 90, 3200, 0, 90f, 88, GearState.D)
+        assertTrue(resumed in 88..91)
+
+        // Passing start gate (dist jumps 40m -> 4200m) resets average cleanly
+        tracker.update(t + 3000L, true, 90, 40, 0, 90f, 88, GearState.D)
+        val afterGate = tracker.update(t + 4000L, true, 90, 4200, 0, 62f, 60, GearState.D)
+        assertEquals(62, afterGate)
+
+        // Long exit (>4s) resets completely
+        assertEquals(0, tracker.update(t + 5000L, false, 0, 0, 0, 70f, 68, GearState.D))
+        assertEquals(0, tracker.update(t + 10000L, false, 0, 0, 0, 70f, 68, GearState.D))
+        assertEquals(70, tracker.update(t + 11000L, true, 80, 3000, 0, 70f, 68, GearState.D))
+
+        // Gen5WTelemetryAdapter keeps HudUiState equal during constant-speed section cruise (Dirty Check)
+        val adapter = Gen5WTelemetryAdapter()
+        val tel = TelemetryData(
+            seq = 1L, speedKmh = 76, gpsSpeedKmh = 80f, dir = TbtDirection.NONE, distM = 0,
+            camLimit = 90, camDistM = 3000, camSection = true, receivedAtMs = 1000L, gear = "D"
+        )
+        val s1 = adapter.adapt(tel, null, null, 1000L, 0f, false, false, 0f, 0f)
+        val s2 = adapter.adapt(tel.copy(seq = 2L, receivedAtMs = 1200L), null, null, 1200L, 0f, false, false, 0f, 0f)
+        assertEquals(80, s1.camera.sectionAvgKmh)
+        assertEquals(s1, s2)
     }
 }

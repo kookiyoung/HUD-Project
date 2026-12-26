@@ -14,12 +14,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Hardware-accelerated AMOLED HUD View rendering the single immutable HudUiState via HudRenderers.
+ * Direct-rasterization AMOLED HUD View (zero offscreen bitmap / zero scaleY squeeze):
  * - Pure #000000 background for zero glare / zero ghost outline on windshield film.
  * - Supports both horizontal (scaleX=-1) and vertical (scaleY=-1) reflection mirroring.
+ * - Dirty-checked rendering capped at 200ms (5Hz max) to keep Galaxy S9 thermal load minimal.
+ *   (Pixel shift & alignment preset switches trigger an immediate single redraw.)
  * - OLED burn-in prevention: 9-point ±3px pixel shifting every 90 seconds.
  * - 500ms blink tick driven only when turn signal / BCW warnings are active.
- * - Preserves CAM benchmark view and unplug countdown / sleep blank screens.
  */
 class HudView(context: Context) : View(context) {
 
@@ -38,8 +39,28 @@ class HudView(context: Context) : View(context) {
     private var pixelShiftX = 0f
     @Volatile
     private var pixelShiftY = 0f
+    @Volatile
     private var blinkOn = true
     private val blinkScheduled = AtomicBoolean(false)
+
+    // Low-thermal Dirty Check + 200ms (5Hz) throttle state
+    @Volatile
+    private var lastDrawnState: HudUiState? = null
+    @Volatile
+    private var lastDrawnBlinkOn: Boolean = true
+    @Volatile
+    private var lastDrawMs: Long = 0L
+    private val pendingDrawScheduled = AtomicBoolean(false)
+    @Volatile
+    var dirtySkipCount: Long = 0L
+        private set
+    @Volatile
+    var throttleSkipCount: Long = 0L
+        private set
+    private var drawWindowStartMs: Long = 0L
+    private var drawWindowCount: Int = 0
+    @Volatile
+    private var lastWindowFps: Float = 0f
 
     // --- Pre-allocated Paints for Camera Benchmark / Sleep / Countdown ---
     private val rectA = RectF()
@@ -67,7 +88,12 @@ class HudView(context: Context) : View(context) {
         typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         textAlign = Paint.Align.CENTER
         fontFeatureSettings = "tnum"
-        color = Color.rgb(255, 179, 0)
+        color = Color.rgb(255, 191, 0)
+    }
+
+    private val delayedDrawRunnable = Runnable {
+        pendingDrawScheduled.set(false)
+        postInvalidate()
     }
 
     private val pixelShiftRunnable = object : Runnable {
@@ -76,7 +102,7 @@ class HudView(context: Context) : View(context) {
             val offset = PIXEL_SHIFT_OFFSETS[pixelShiftIndex]
             pixelShiftX = offset.first
             pixelShiftY = offset.second
-            postInvalidateOnAnimation()
+            requestImmediateRedraw()
             handler.postDelayed(this, PIXEL_SHIFT_INTERVAL_MS)
         }
     }
@@ -87,14 +113,20 @@ class HudView(context: Context) : View(context) {
             val st = uiStateRef.get()
             if (st.bcw.anyActive || st.turnSignal != TurnSignalState.OFF) {
                 blinkOn = !blinkOn
-                postInvalidateOnAnimation()
+                scheduleThrottledRedraw()
                 if (blinkScheduled.compareAndSet(false, true)) {
                     handler.postDelayed(this, BLINK_INTERVAL_MS)
                 }
-            } else {
+            } else if (!blinkOn) {
                 blinkOn = true
+                scheduleThrottledRedraw()
             }
         }
+    }
+
+    init {
+        // Explicit LAYER_TYPE_NONE: never cache offscreen bitmap & squeeze via scaleY
+        setLayerType(LAYER_TYPE_NONE, null)
     }
 
     @Volatile
@@ -102,7 +134,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -111,7 +143,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -120,7 +152,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -129,7 +161,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -138,7 +170,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -147,7 +179,7 @@ class HudView(context: Context) : View(context) {
         set(value) {
             if (field != value) {
                 field = value
-                postInvalidateOnAnimation()
+                requestImmediateRedraw()
             }
         }
 
@@ -157,7 +189,7 @@ class HudView(context: Context) : View(context) {
             if (field != value) {
                 field = value
                 if (cameraViewMode) {
-                    postInvalidateOnAnimation()
+                    requestImmediateRedraw()
                 }
             }
         }
@@ -165,19 +197,41 @@ class HudView(context: Context) : View(context) {
     fun getPixelShiftX(): Float = pixelShiftX
     fun getPixelShiftY(): Float = pixelShiftY
 
-    fun updateUiState(state: HudUiState) {
+    fun getActualRenderFps(): Float {
+        val now = SystemClock.elapsedRealtime()
+        if (lastDrawMs == 0L || (now - lastDrawMs) > 2500L) {
+            return 0f
+        }
+        return lastWindowFps
+    }
+
+    fun updateUiState(state: HudUiState, forceImmediate: Boolean = false) {
         uiStateRef.set(state)
         if (state.bcw.anyActive || state.turnSignal != TurnSignalState.OFF) {
             ensureBlinkRunning()
+        } else if (!blinkOn) {
+            blinkOn = true
         }
-        postInvalidateOnAnimation()
+
+        if (forceImmediate) {
+            requestImmediateRedraw()
+            return
+        }
+
+        // Dirty Check: skip redraw completely when rendered state snapshot is unchanged
+        if (state == lastDrawnState && blinkOn == lastDrawnBlinkOn) {
+            dirtySkipCount++
+            return
+        }
+
+        scheduleThrottledRedraw()
     }
 
     fun updateTelemetry(data: TelemetryData, stats: TelemetryStats) {
         telemetryRef.set(data)
         statsRef.set(stats)
         if (cameraViewMode) {
-            postInvalidateOnAnimation()
+            scheduleThrottledRedraw()
         }
     }
 
@@ -192,13 +246,36 @@ class HudView(context: Context) : View(context) {
     fun updateCameraFrame(frame: CameraFrameData?) {
         cameraRef.set(frame)
         if (cameraViewMode) {
-            postInvalidateOnAnimation()
+            requestImmediateRedraw()
         }
     }
 
     fun getLastTelemetry(): TelemetryData? = telemetryRef.get()
     fun getLastMedia(): MediaData? = mediaRef.get()
     fun getLastThermal(): ThermalPowerState? = thermalRef.get()
+
+    private fun requestImmediateRedraw() {
+        if (pendingDrawScheduled.getAndSet(false)) {
+            handler.removeCallbacks(delayedDrawRunnable)
+        }
+        postInvalidate()
+    }
+
+    private fun scheduleThrottledRedraw() {
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - lastDrawMs
+        if (lastDrawMs == 0L || elapsed >= MIN_RENDER_INTERVAL_MS) {
+            if (pendingDrawScheduled.getAndSet(false)) {
+                handler.removeCallbacks(delayedDrawRunnable)
+            }
+            postInvalidate()
+        } else {
+            throttleSkipCount++
+            if (pendingDrawScheduled.compareAndSet(false, true)) {
+                handler.postDelayed(delayedDrawRunnable, (MIN_RENDER_INTERVAL_MS - elapsed).coerceAtLeast(16L))
+            }
+        }
+    }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
@@ -209,7 +286,9 @@ class HudView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(pixelShiftRunnable)
         handler.removeCallbacks(blinkRunnable)
+        handler.removeCallbacks(delayedDrawRunnable)
         blinkScheduled.set(false)
+        pendingDrawScheduled.set(false)
         super.onDetachedFromWindow()
     }
 
@@ -226,11 +305,29 @@ class HudView(context: Context) : View(context) {
         val h = height.toFloat()
         if (w <= 0f || h <= 0f) return
 
+        val now = SystemClock.elapsedRealtime()
+        lastDrawMs = now
+        if (drawWindowStartMs == 0L) {
+            drawWindowStartMs = now
+            drawWindowCount = 1
+        } else {
+            drawWindowCount++
+            val winElapsed = now - drawWindowStartMs
+            if (winElapsed >= 1000L) {
+                lastWindowFps = (drawWindowCount * 1000f) / winElapsed
+                drawWindowStartMs = now
+                drawWindowCount = 0
+            }
+        }
+
         // Pure OLED black clear
         canvas.drawColor(Color.BLACK)
         if (blankedForSleep) return
 
         val state = uiStateRef.get()
+        lastDrawnState = state
+        lastDrawnBlinkOn = blinkOn
+
         val flipX = if (mirrorEnabled) -1f else 1f
         val flipY = if (mirrorVertical) -1f else 1f
 
@@ -241,7 +338,7 @@ class HudView(context: Context) : View(context) {
 
         // Film attachment alignment mode uses full exact screen edges (0..w, 0..h) without pixel shift
         if (state.filmAttachMode) {
-            renderers.drawFilmAlignmentGrid(canvas, w, h)
+            renderers.drawFilmAlignmentGrid(canvas, w, h, state.anamorphicRatio)
             canvas.restore()
             return
         }
@@ -258,7 +355,7 @@ class HudView(context: Context) : View(context) {
         }
 
         if (cameraViewMode) {
-            drawCameraBenchmarkScreen(canvas, telemetryRef.get(), cameraRef.get(), SystemClock.elapsedRealtime(), w, h)
+            drawCameraBenchmarkScreen(canvas, telemetryRef.get(), cameraRef.get(), now, w, h)
             canvas.restore()
             return
         }
@@ -331,15 +428,16 @@ class HudView(context: Context) : View(context) {
         artPaint.colorFilter = null
         artPaint.alpha = 255
         canvas.drawBitmap(frame.bitmap, null, rectA, artPaint)
-        artBorderPaint.strokeWidth = maxOf(1.5f, density)
+        artBorderPaint.strokeWidth = maxOf(2f, density)
         canvas.drawRect(rectA, artBorderPaint)
     }
 
     companion object {
-        private const val STALE_TIMEOUT_MS = 3000L
+        private const val MIN_RENDER_INTERVAL_MS = 200L // Hard 5Hz max redraw cap
+        private const val STALE_TIMEOUT_MS = 3000L // >= 2000ms for 5Hz RX stability
         private const val CAMERA_TIMEOUT_MS = 2500L
         private const val PIXEL_SHIFT_INTERVAL_MS = 90_000L // 1.5 min OLED burn-in shift
-        private const val BLINK_INTERVAL_MS = 450L
+        private const val BLINK_INTERVAL_MS = 500L
 
         private val PIXEL_SHIFT_OFFSETS = arrayOf(
             0f to 0f,

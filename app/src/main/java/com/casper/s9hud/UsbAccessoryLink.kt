@@ -84,7 +84,8 @@ class UsbAccessoryLink(
         val sysUsbConfig: String,
         val sysUsbConfigfs: String,
         val wlanIp: String,
-        val adbTcpPort: String
+        val adbTcpPort: String,
+        val serialNumber: String = ""
     ) {
         fun isTargetVidPid(): Boolean = vidPid.equals(HUD_VID_PID, ignoreCase = true)
 
@@ -412,7 +413,9 @@ class UsbAccessoryLink(
         private const val TAG = "CasperHUD-USB"
         private const val TTY_DEVICE = "/dev/ttyGS0"
         const val HUD_VID_PID = "1d6b:0104"
-        const val HUD_PRODUCT_NAME = "Casper-S9-HUD"
+        const val HUD_SERIAL_NUMBER = "CASPER-S9-HUD-01"
+        const val HUD_MANUFACTURER = "CasperHUD"
+        const val HUD_PRODUCT_NAME = "S9-HUD-ACM"
         private const val G1 = "/config/usb_gadget/g1"
         private const val ANDROID0 = "/sys/class/android_usb/android0"
         private const val DEFAULT_UDC_NAME = "10c00000.dwc3"
@@ -469,6 +472,7 @@ class UsbAccessoryLink(
         fun readGadgetIdentityViaRoot(): GadgetIdentity {
             val cmd = "echo \"VID=\$(cat $G1/idVendor 2>/dev/null)\"; " +
                 "echo \"PID=\$(cat $G1/idProduct 2>/dev/null)\"; " +
+                "echo \"SER=\$(cat $G1/strings/0x409/serialnumber 2>/dev/null)\"; " +
                 "echo \"PROD=\$(cat $G1/strings/0x409/product 2>/dev/null)\"; " +
                 "echo \"FN=\$(cat $ANDROID0/functions 2>/dev/null)\"; " +
                 "echo \"UDC=\$(cat $G1/UDC 2>/dev/null)\"; " +
@@ -478,7 +482,7 @@ class UsbAccessoryLink(
                 "echo \"TCP=\$(getprop service.adb.tcp.port)\""
             val (rc, out) = runRootCapture(cmd, 3000L)
             if (rc != 0) {
-                return GadgetIdentity("미확인", "", "", "미확인", "", "", "", "", "", "")
+                return GadgetIdentity("미확인", "", "", "미확인", "", "", "", "", "", "", "")
             }
             val map = HashMap<String, String>()
             for (line in out.lines()) {
@@ -502,7 +506,8 @@ class UsbAccessoryLink(
                 sysUsbConfig = map["CFG"] ?: "",
                 sysUsbConfigfs = map["CFGFS"] ?: "",
                 wlanIp = map["WLAN"] ?: "",
-                adbTcpPort = map["TCP"] ?: ""
+                adbTcpPort = map["TCP"] ?: "",
+                serialNumber = map["SER"] ?: ""
             )
         }
 
@@ -511,7 +516,7 @@ class UsbAccessoryLink(
          * - NEVER unlinks/relinks /config/usb_gadget/g1/configs/b.1/ symlinks (avoids kernel misc_open deadlock).
          * - Sets sys.usb.config=none and sys.usb.configfs=2 (runtime-only) to disable ALL init.usb*.rc
          *   18d1:2d00..2d05 AOA triggers.
-         * - Selects pure CDC-ACM via android0/functions="acm" with 0x1d6b:0x0104 / Casper-S9-HUD.
+         * - Selects pure CDC-ACM via android0/functions="acm" with 0x1d6b:0x0104 / CASPER-S9-HUD-01 / S9-HUD-ACM.
          * - NEVER writes persist.sys.usb.config and NEVER runs on boot — reboot restores stock ADB.
          */
         fun switchToPureAcmGadgetViaRoot(): Pair<Boolean, GadgetIdentity> {
@@ -528,7 +533,9 @@ class UsbAccessoryLink(
                 "echo 0x02 > $G1/bDeviceClass; " +
                 "echo 0x00 > $G1/bDeviceSubClass; " +
                 "echo 0x00 > $G1/bDeviceProtocol; " +
-                "echo \"CasperHUD\" > $G1/strings/0x409/manufacturer; " +
+                "mkdir -p $G1/strings/0x409 2>/dev/null || true; " +
+                "echo \"$HUD_SERIAL_NUMBER\" > $G1/strings/0x409/serialnumber; " +
+                "echo \"$HUD_MANUFACTURER\" > $G1/strings/0x409/manufacturer; " +
                 "echo \"$HUD_PRODUCT_NAME\" > $G1/strings/0x409/product; " +
                 "echo \"acm\" > $ANDROID0/functions; " +
                 "echo \"\$UDC_VAL\" > $G1/UDC; " +
@@ -558,6 +565,9 @@ class UsbAccessoryLink(
                 "echo 0x00 > $G1/bDeviceClass; " +
                 "echo 0x00 > $G1/bDeviceSubClass; " +
                 "echo 0x00 > $G1/bDeviceProtocol; " +
+                "mkdir -p $G1/strings/0x409 2>/dev/null || true; " +
+                "SER_VAL=\$(getprop ro.serialno); " +
+                "[ -n \"\$SER_VAL\" ] && echo \"\$SER_VAL\" > $G1/strings/0x409/serialnumber 2>/dev/null || true; " +
                 "echo \"SAMSUNG\" > $G1/strings/0x409/manufacturer; " +
                 "echo \"SAMSUNG_Android\" > $G1/strings/0x409/product; " +
                 "echo \"mtp,acm,conn_gadget,adb\" > $ANDROID0/functions; " +

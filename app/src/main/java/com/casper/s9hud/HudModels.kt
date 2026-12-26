@@ -193,6 +193,34 @@ data class LaneInfo(
     val recommended: Boolean
 )
 
+enum class HudDesignStyle(
+    val id: Int,
+    val chipLabel: String,
+    val displayName: String
+) {
+    CLASSIC(0, "기본모드", "기본 모드 (고휘도 네온)"),
+    BMW_EDGE(1, "모드A·티파니", "모드 A · BMW × 티파니"),
+    GENESIS_SCULPT(2, "모드B·에르메스", "모드 B · 제네시스 × 롤렉스·에르메스"),
+    MBUX_AR(3, "모드C·보테가", "모드 C · 벤츠 AR × 보테가·에르메스"),
+    CARPLAY_SOFT(4, "모드D·까르띠에", "모드 D · 카플레이 × 티파니·까르띠에");
+
+    fun next(): HudDesignStyle = when (this) {
+        BMW_EDGE -> GENESIS_SCULPT
+        GENESIS_SCULPT -> MBUX_AR
+        MBUX_AR -> CARPLAY_SOFT
+        CARPLAY_SOFT -> CLASSIC
+        CLASSIC -> BMW_EDGE
+    }
+
+    companion object {
+        const val DEFAULT_ID = 2
+
+        fun fromId(id: Int): HudDesignStyle {
+            return values().firstOrNull { it.id == id } ?: GENESIS_SCULPT
+        }
+    }
+}
+
 data class RemoteHudConfig(
     val version: Int,
     val mirrorH: Boolean? = null,
@@ -203,7 +231,8 @@ data class RemoteHudConfig(
     val dayHbm: Boolean? = null,
     val cameraViewMode: Boolean? = null,
     val filmAttachMode: Boolean? = null,
-    val tbtTtcSec: Int? = null
+    val tbtTtcSec: Int? = null,
+    val designStyle: Int? = null
 )
 
 data class TelemetryData(
@@ -249,6 +278,9 @@ data class TelemetryData(
     val tbtAngle: Int = 0,
     val tbtRoad: String = "",
     val tbtCode: Int = 0,
+    val guideColor: String = "",
+    // Optional live GNSS/GPS speed (km/h) forwarded by Gen5W for GPS-first section avg calculation
+    val gpsSpeedKmh: Float? = null,
     // Optional remote HUD options pushed from Gen5W Admin screen (nested "cfg" JSON)
     val remoteConfig: RemoteHudConfig? = null
 )

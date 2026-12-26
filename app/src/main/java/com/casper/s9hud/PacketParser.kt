@@ -98,8 +98,14 @@ object PacketParser {
             val tbtAngle = tbtObj?.optInt("r_ang", 0)?.coerceIn(0, 360) ?: 0
             val tbtRoad = tbtObj?.optString("road", "")?.trim().orEmpty()
             val tbtCode = tbtObj?.optInt("code", 0)?.coerceAtLeast(0) ?: 0
+            val tbtColor = tbtObj?.optString("color", "")?.trim().orEmpty()
+                .ifEmpty { obj.optString("guide_color", "").trim() }
             val tbtDist = tbtObj?.optInt("dist", -1) ?: -1
             val finalDistM = if (tbtDist >= 0) tbtDist else distM
+            val gpsSpeedKmh = if (obj.has("gps_kmh") && !obj.isNull("gps_kmh")) {
+                val rawGps = obj.optDouble("gps_kmh", -1.0)
+                if (rawGps.isFinite() && rawGps in 0.0..399.0) rawGps.toFloat() else null
+            } else null
 
             TelemetryData(
                 seq = seq,
@@ -142,6 +148,8 @@ object PacketParser {
                 tbtAngle = tbtAngle,
                 tbtRoad = tbtRoad,
                 tbtCode = tbtCode,
+                guideColor = tbtColor,
+                gpsSpeedKmh = gpsSpeedKmh,
                 remoteConfig = parseRemoteConfig(obj.optJSONObject("cfg"))
             )
         } catch (_: Exception) {
@@ -169,6 +177,9 @@ object PacketParser {
             filmAttachMode = optFlag(cfgObj, "film"),
             tbtTtcSec = if (cfgObj.has("ttc") && !cfgObj.isNull("ttc")) {
                 if (cfgObj.optInt("ttc", 30) >= 45) 60 else 30
+            } else null,
+            designStyle = if (cfgObj.has("ds") && !cfgObj.isNull("ds")) {
+                cfgObj.optInt("ds", HudDesignStyle.DEFAULT_ID).coerceIn(0, 4)
             } else null
         )
     }
