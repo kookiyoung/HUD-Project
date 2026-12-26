@@ -43,6 +43,18 @@ object UsbFrameCodec {
         val payload: ByteArray
     )
 
+    private val CRC16_TABLE: IntArray = IntArray(256) { idx ->
+        var c = idx shl 8
+        for (bit in 0 until 8) {
+            c = if ((c and 0x8000) != 0) {
+                ((c shl 1) xor 0x1021) and 0xFFFF
+            } else {
+                (c shl 1) and 0xFFFF
+            }
+        }
+        c and 0xFFFF
+    }
+
     /**
      * CRC-16/CCITT-FALSE: polynomial 0x1021, init 0xFFFF, MSB-first, no reflect, no final XOR.
      */
@@ -50,14 +62,7 @@ object UsbFrameCodec {
         var crc = 0xFFFF
         val end = offset + length
         for (i in offset until end) {
-            crc = crc xor ((data[i].toInt() and 0xFF) shl 8)
-            for (bit in 0 until 8) {
-                crc = if ((crc and 0x8000) != 0) {
-                    ((crc shl 1) xor 0x1021) and 0xFFFF
-                } else {
-                    (crc shl 1) and 0xFFFF
-                }
-            }
+            crc = ((crc shl 8) xor CRC16_TABLE[((crc ushr 8) xor (data[i].toInt() and 0xFF)) and 0xFF]) and 0xFFFF
         }
         return crc and 0xFFFF
     }

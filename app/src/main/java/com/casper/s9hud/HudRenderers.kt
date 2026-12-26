@@ -40,7 +40,10 @@ class HudRenderers(private val density: Float) {
     private var bcwRightShader: LinearGradient? = null
 
     // Anti-flicker hysteresis state for speed-based TBT TTC imminent highlight
-    private var lastImminentKey: String = ""
+    private var lastImminentDir: TbtDirection? = null
+    private var lastImminentEv: Int = -1
+    private var lastImminentSide: Int = -1
+    private var lastImminentRoad: String = ""
     private var lastImminentDistM: Int = -1
 
     // --- Pre-allocated Paints (zero allocation in onDraw) ---
@@ -554,108 +557,6 @@ class HudRenderers(private val density: Float) {
         }
     }
 
-    private fun drawRightEvStatus(
-        canvas: Canvas,
-        ev: EvStatusInfo,
-        colL: Float,
-        colR: Float,
-        topRowCy: Float,
-        botRowCy: Float,
-        u: Float,
-        showRegen: Boolean
-    ) {
-        val cx = (colL + colR) * 0.5f
-
-        // Single-line battery outline icon + bold XX% + secondary XXX km (matching mockups 1 & 4)
-        val pct = ev.batteryPct
-        val pctStr = if (pct != null) "$pct%" else "--%"
-        val rangeStr = if (ev.rangeKm != null) "${ev.rangeKm} km" else "-- km"
-
-        val iconW = 38f * u
-        val iconH = 19f * u
-        numPaint.textSize = 24f * u
-        val pctW = numPaint.measureText(pctStr)
-        koTextPaint.textSize = 20f * u
-        val rangeW = koTextPaint.measureText(rangeStr)
-        val gap1 = 10f * u
-        val gap2 = 12f * u
-        val topStartX = cx - (iconW + gap1 + pctW + gap2 + rangeW) * 0.5f
-
-        drawBatteryOutlineIcon(
-            canvas = canvas,
-            left = topStartX,
-            top = topRowCy - iconH * 0.5f,
-            w = iconW,
-            h = iconH,
-            pct = pct ?: 0,
-            alpha = 1f
-        )
-
-        numPaint.color = colors.primary
-        numPaint.textAlign = Paint.Align.LEFT
-        val pctY = topRowCy - (numPaint.descent() + numPaint.ascent()) * 0.5f
-        canvas.drawText(pctStr, topStartX + iconW + gap1, pctY, numPaint)
-
-        koTextPaint.color = colors.secondary
-        koTextPaint.textAlign = Paint.Align.LEFT
-        val rngY = topRowCy - (koTextPaint.descent() + koTextPaint.ascent()) * 0.5f
-        canvas.drawText(rangeStr, topStartX + iconW + gap1 + pctW + gap2, rngY, koTextPaint)
-
-        // Bottom: Regen + HOLD (green outline pill when ACTIVE, plain muted text when STANDBY/OFF)
-        val isHoldActive = ev.autoHold == AutoHoldState.ACTIVE
-        val holdColor = when (ev.autoHold) {
-            AutoHoldState.ACTIVE -> colors.activeGreen
-            AutoHoldState.STANDBY -> colors.secondary
-            AutoHoldState.OFF -> colors.inactiveLane
-        }
-
-        val badgeW = 66f * u
-        val badgeH = 30f * u
-
-        if (showRegen) {
-            val regenLabel = ev.regenLabel()
-            koBoldPaint.textSize = 21f * u
-            val regenW = 28f * u + koBoldPaint.measureText(regenLabel)
-            val gap = 18f * u
-            val botStartX = cx - (regenW + gap + badgeW) * 0.5f
-
-            drawRegenIcon(canvas, botStartX + 11f * u, botRowCy, 11.5f * u, colors.secondary)
-            koBoldPaint.color = colors.secondary
-            koBoldPaint.textAlign = Paint.Align.LEFT
-            val regenY = botRowCy - (koBoldPaint.descent() + koBoldPaint.ascent()) * 0.5f
-            canvas.drawText(regenLabel, botStartX + 28f * u, regenY, koBoldPaint)
-
-            drawHoldBadge(canvas, botStartX + regenW + gap, botRowCy - badgeH * 0.5f, badgeW, badgeH, isHoldActive, holdColor, u)
-        } else {
-            drawHoldBadge(canvas, cx - badgeW * 0.5f, botRowCy - badgeH * 0.5f, badgeW, badgeH, isHoldActive, holdColor, u)
-        }
-    }
-
-    private fun drawHoldBadge(
-        canvas: Canvas,
-        left: Float,
-        top: Float,
-        w: Float,
-        h: Float,
-        active: Boolean,
-        color: Int,
-        u: Float
-    ) {
-        rectA.set(left, top, left + w, top + h)
-        if (active) {
-            fillPaint.color = HudColorPalette.withAlpha(color, 26)
-            canvas.drawRoundRect(rectA, 6f * u, 6f * u, fillPaint)
-            strokePaint.color = color
-            strokePaint.strokeWidth = 2.0f * u
-            canvas.drawRoundRect(rectA, 6f * u, 6f * u, strokePaint)
-        }
-        koBoldPaint.textSize = 18f * u
-        koBoldPaint.color = color
-        koBoldPaint.textAlign = Paint.Align.CENTER
-        val holdY = rectA.centerY() - (koBoldPaint.descent() + koBoldPaint.ascent()) * 0.5f
-        canvas.drawText("HOLD", rectA.centerX(), holdY, koBoldPaint)
-    }
-
     // =========================================================================
     // Scene 2 & 3: Navigation TBT (Center + Right)
     // =========================================================================
@@ -678,21 +579,33 @@ class HudRenderers(private val density: Float) {
         // Main TBT Arrow (82dp) + distance value + inline unit
         val arrowSize = 82f * u
         val distM = nav.distanceM.coerceAtLeast(0)
-        val navKey = "${nav.direction.name}|${nav.tbtEv}|${nav.tbtSide}|${nav.crossroadName}"
+        val sameNav = nav.direction == lastImminentDir &&
+            nav.tbtEv == lastImminentEv &&
+            nav.tbtSide == lastImminentSide &&
+            nav.crossroadName == lastImminentRoad
         val (rawImminent, barMaxDistM) = computeTbtImminent(speedKmh, distM, ttcSec)
         val isImminent: Boolean
         if (distM <= 0) {
-            lastImminentKey = ""
+            lastImminentDir = null
+            lastImminentEv = -1
+            lastImminentSide = -1
+            lastImminentRoad = ""
             lastImminentDistM = -1
             isImminent = false
         } else {
-            val heldImminent = (navKey == lastImminentKey && lastImminentDistM > 0 && distM <= lastImminentDistM + 120)
+            val heldImminent = sameNav && lastImminentDistM > 0 && distM <= lastImminentDistM + 120
             isImminent = rawImminent || heldImminent
             if (isImminent) {
-                lastImminentKey = navKey
+                lastImminentDir = nav.direction
+                lastImminentEv = nav.tbtEv
+                lastImminentSide = nav.tbtSide
+                lastImminentRoad = nav.crossroadName
                 lastImminentDistM = distM
-            } else if (navKey != lastImminentKey) {
-                lastImminentKey = ""
+            } else if (!sameNav) {
+                lastImminentDir = null
+                lastImminentEv = -1
+                lastImminentSide = -1
+                lastImminentRoad = ""
                 lastImminentDistM = -1
             }
         }
@@ -1093,14 +1006,20 @@ class HudRenderers(private val density: Float) {
         path.lineTo(cx - s * 0.26f, cy + s * 0.20f)
         path.close()
         canvas.drawPath(path, fillPaint)
-        // Twin waves
-        for (wy in floatArrayOf(cy + s * 0.30f, cy + s * 0.40f)) {
-            path.reset()
-            path.moveTo(cx - s * 0.36f, wy)
-            path.quadTo(cx - s * 0.18f, wy - s * 0.06f, cx, wy)
-            path.quadTo(cx + s * 0.18f, wy + s * 0.06f, cx + s * 0.36f, wy)
-            canvas.drawPath(path, strokePaint)
-        }
+        // Twin waves (zero array allocation)
+        val wy1 = cy + s * 0.30f
+        path.reset()
+        path.moveTo(cx - s * 0.36f, wy1)
+        path.quadTo(cx - s * 0.18f, wy1 - s * 0.06f, cx, wy1)
+        path.quadTo(cx + s * 0.18f, wy1 + s * 0.06f, cx + s * 0.36f, wy1)
+        canvas.drawPath(path, strokePaint)
+
+        val wy2 = cy + s * 0.40f
+        path.reset()
+        path.moveTo(cx - s * 0.36f, wy2)
+        path.quadTo(cx - s * 0.18f, wy2 - s * 0.06f, cx, wy2)
+        path.quadTo(cx + s * 0.18f, wy2 + s * 0.06f, cx + s * 0.36f, wy2)
+        canvas.drawPath(path, strokePaint)
     }
 
     /** Ferry train (car-shuttle rail transport): locomotive cab + twin rail tracks */
@@ -1220,16 +1139,20 @@ class HudRenderers(private val density: Float) {
             drawLanesRow(canvas, nav.lanes, cx, topRowCy, availW, u)
         }
 
-        // Bottom: ETA · Remaining distance (keep 1 decimal for km >= 10, e.g., 12.4 km)
-        val etaParts = ArrayList<String>(2)
-        if (nav.etaText.isNotEmpty()) etaParts.add(nav.etaText)
-        if (nav.totalRemainDistM > 0) etaParts.add(formatRemainDist(nav.totalRemainDistM))
-        if (etaParts.isNotEmpty()) {
+        // Bottom: ETA · Remaining distance (zero-alloc formatting)
+        val hasEta = nav.etaText.isNotEmpty()
+        val hasRemain = nav.totalRemainDistM > 0
+        if (hasEta || hasRemain) {
+            val etaLine = when {
+                hasEta && hasRemain -> "${nav.etaText} · ${formatRemainDist(nav.totalRemainDistM)}"
+                hasEta -> nav.etaText
+                else -> formatRemainDist(nav.totalRemainDistM)
+            }
             koTextPaint.textSize = 22f * u
             koTextPaint.color = colors.secondary
             koTextPaint.textAlign = Paint.Align.CENTER
             val txt = TextUtils.ellipsize(
-                etaParts.joinToString(" · "),
+                etaLine,
                 koTextPaint,
                 availW,
                 TextUtils.TruncateAt.END
@@ -1487,14 +1410,14 @@ class HudRenderers(private val density: Float) {
         // Middle 4 columns: TOP = big bold tabular value + inline unit, BOTTOM = Korean label
         val rowBaseY = safeT + safeH * 0.53f
         val colW = safeW * 0.25f
-        val labels = arrayOf("주행 거리", "소요 시간", "평균 전비", "소모 배터리")
+        val labels = TRIP_LABELS
         val values = arrayOf(
             "%.1f".format(s.distanceKm),
             "${s.durationMin}",
             "%.1f".format(s.avgEfficiencyKmPerKwh),
             if (s.consumedBatteryPct > 0) "-${s.consumedBatteryPct}" else "0"
         )
-        val units = arrayOf(" km", " 분", " km/kWh", " %")
+        val units = TRIP_UNITS
         val valueColors = intArrayOf(
             colors.primary,
             colors.primary,
@@ -1938,13 +1861,16 @@ class HudRenderers(private val density: Float) {
     private fun formatRemainDist(meters: Int): String {
         val m = meters.coerceAtLeast(0)
         return if (m >= 1000) {
-            "%.1f km".format(m / 1000f)
+            val tenths = (m + 50) / 100
+            "${tenths / 10}.${tenths % 10} km"
         } else {
             "$m m"
         }
     }
 
     companion object {
+        private val TRIP_LABELS = arrayOf("주행 거리", "소요 시간", "평균 전비", "소모 배터리")
+        private val TRIP_UNITS = arrayOf(" km", " 분", " km/kWh", " %")
         /**
          * Speed-linked TBT imminent highlight & gauge bar range:
          * - Imminent when remaining distance <= 100m OR (speed >= 20 km/h && dist <= speed * ttcSec).
@@ -1969,8 +1895,12 @@ class HudRenderers(private val density: Float) {
             val m = meters.coerceAtLeast(0)
             return when {
                 m >= 1000 -> {
-                    val km = m / 1000f
-                    (if (km >= 10f) "${km.toInt()}" else "%.1f".format(km)) to "km"
+                    if (m >= 10000) {
+                        "${m / 1000}" to "km"
+                    } else {
+                        val tenths = (m + 50) / 100
+                        if (tenths >= 100) "${tenths / 10}" to "km" else "${tenths / 10}.${tenths % 10}" to "km"
+                    }
                 }
                 m >= 100 -> {
                     val q = ((m + 5) / 10) * 10

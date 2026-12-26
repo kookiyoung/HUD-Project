@@ -294,8 +294,7 @@ class Gen5WTelemetryAdapter(
     private var integratedDistanceKm: Float = 0f
     private var lastSpeedSampleMs: Long = -1L
     private var lastTrackId: String = ""
-    private var mediaPopupUntilMs: Long = -1L
-    private var lastMediaPopupState: MediaPopupState = MediaPopupState()
+    private var lastMediaPopupState: MediaPopupState = EMPTY_MEDIA_POPUP
     private var callPopupUntilMs: Long = -1L
     private var lastCallState: IncomingCallState = IncomingCallState()
 
@@ -314,8 +313,7 @@ class Gen5WTelemetryAdapter(
         val hasContent = media.title.isNotBlank() || media.artist.isNotBlank() || media.artwork != null
         if (!hasContent) {
             lastTrackId = ""
-            lastMediaPopupState = MediaPopupState()
-            mediaPopupUntilMs = -1L
+            lastMediaPopupState = EMPTY_MEDIA_POPUP
             return
         }
         val sameTrack = media.trackId == lastTrackId
@@ -327,7 +325,6 @@ class Gen5WTelemetryAdapter(
             artwork = media.artwork ?: if (sameTrack) lastMediaPopupState.artwork else null,
             alpha = 1f
         )
-        mediaPopupUntilMs = Long.MAX_VALUE
     }
 
     fun adapt(
@@ -345,16 +342,17 @@ class Gen5WTelemetryAdapter(
         filmAttachMode: Boolean = false,
         tbtTtcSec: Int = 30
     ): HudUiState {
-        val isStale = telemetry == null || (nowMs - telemetry.receivedAtMs) > staleTimeoutMs
+        val liveTel = if (telemetry != null && (nowMs - telemetry.receivedAtMs) <= staleTimeoutMs) telemetry else null
+        val isStale = liveTel == null
         val gear = telemetry?.let { GearState.parse(it.gear) } ?: GearState.D
-        val speed = if (telemetry != null && !isStale) telemetry.speedKmh else 0
+        val speed = liveTel?.speedKmh ?: 0
 
         // Track simple trip stats when driving in D/R/N
-        if (telemetry != null && !isStale) {
+        if (liveTel != null) {
             if (gear != GearState.P) {
                 if (driveStartMs < 0L) {
                     driveStartMs = nowMs
-                    driveStartBatteryPct = telemetry.evBatteryPct
+                    driveStartBatteryPct = liveTel.evBatteryPct
                     integratedDistanceKm = 0f
                 }
                 if (lastSpeedSampleMs > 0L) {
@@ -372,11 +370,11 @@ class Gen5WTelemetryAdapter(
             lastGear = gear
         }
 
-        val pdwState = if (telemetry != null && !isStale) {
+        val pdwState = if (liveTel != null) {
             PdwSensorState.fromZoneList(
-                active = telemetry.pdwActive,
-                zones = telemetry.pdwZones,
-                minCm = telemetry.pdwMinCm
+                active = liveTel.pdwActive,
+                zones = liveTel.pdwZones,
+                minCm = liveTel.pdwMinCm
             )
         } else {
             PdwSensorState()
@@ -399,7 +397,7 @@ class Gen5WTelemetryAdapter(
             summaryFadeAlpha = 0f
         } else if (gear == GearState.R || (speed <= 10 && pdwState.active)) {
             resolvedMode = HudScreenMode.PDW_PARKING
-        } else if (telemetry != null && !isStale && (telemetry.dir != TbtDirection.NONE || telemetry.tbtEv > 0)) {
+        } else if (liveTel != null && (liveTel.dir != TbtDirection.NONE || liveTel.tbtEv > 0)) {
             resolvedMode = HudScreenMode.NAVIGATION_TBT
         } else {
             resolvedMode = HudScreenMode.FREE_DRIVE
@@ -413,7 +411,7 @@ class Gen5WTelemetryAdapter(
         val roadName = telemetry?.roadName?.takeIf { it.isNotBlank() } ?: fallbackLoc?.roadName.orEmpty()
         val adminArea = telemetry?.adminArea?.takeIf { it.isNotBlank() } ?: fallbackLoc?.adminArea.orEmpty()
 
-        val mediaPopup = computeMediaPopup(nowMs)
+        val mediaPopup = computeMediaPopup()
         val callPopup = computeIncomingCallPopup(nowMs)
 
         val curBatt = telemetry?.evBatteryPct
@@ -454,34 +452,34 @@ class Gen5WTelemetryAdapter(
                 isIPedal = telemetry?.isIPedal ?: false,
                 autoHold = telemetry?.let { AutoHoldState.parse(it.autoHold) } ?: AutoHoldState.OFF
             ),
-            nav = if (!isStale && (telemetry.dir != TbtDirection.NONE || telemetry.tbtEv > 0)) {
+            nav = if (liveTel != null && (liveTel.dir != TbtDirection.NONE || liveTel.tbtEv > 0)) {
                 TbtNavInfo(
-                    direction = telemetry.dir,
-                    distanceM = telemetry.distM,
-                    nextDir = telemetry.nextDir,
-                    nextDistM = telemetry.nextDistM,
-                    thirdDir = telemetry.thirdDir,
-                    thirdDistM = telemetry.thirdDistM,
-                    crossroadName = telemetry.tbtRoad.ifBlank { telemetry.crossroadName },
-                    lanes = telemetry.lanes,
-                    etaText = telemetry.etaText,
-                    totalRemainDistM = telemetry.totalRemainDistM,
-                    tbtEv = telemetry.tbtEv,
-                    tbtSide = telemetry.tbtSide,
-                    roundaboutExit = telemetry.tbtExit,
-                    roundaboutAngle = telemetry.tbtAngle,
-                    tbtCode = telemetry.tbtCode
+                    direction = liveTel.dir,
+                    distanceM = liveTel.distM,
+                    nextDir = liveTel.nextDir,
+                    nextDistM = liveTel.nextDistM,
+                    thirdDir = liveTel.thirdDir,
+                    thirdDistM = liveTel.thirdDistM,
+                    crossroadName = liveTel.tbtRoad.ifBlank { liveTel.crossroadName },
+                    lanes = liveTel.lanes,
+                    etaText = liveTel.etaText,
+                    totalRemainDistM = liveTel.totalRemainDistM,
+                    tbtEv = liveTel.tbtEv,
+                    tbtSide = liveTel.tbtSide,
+                    roundaboutExit = liveTel.tbtExit,
+                    roundaboutAngle = liveTel.tbtAngle,
+                    tbtCode = liveTel.tbtCode
                 )
             } else {
                 // Route ended / rerouting: clear TBT arrow immediately to prevent ghosting
                 TbtNavInfo()
             },
-            freeDriveLanes = if (!isStale) telemetry.lanes else emptyList(),
+            freeDriveLanes = liveTel?.lanes ?: emptyList(),
             bcw = BcwWarningState(
-                leftActive = !isStale && (telemetry?.bcwLeft == true),
-                rightActive = !isStale && (telemetry?.bcwRight == true)
+                leftActive = liveTel?.bcwLeft == true,
+                rightActive = liveTel?.bcwRight == true
             ),
-            turnSignal = if (isStale) TurnSignalState.OFF else TurnSignalState.parse(telemetry?.turnSignal),
+            turnSignal = if (liveTel == null) TurnSignalState.OFF else TurnSignalState.parse(liveTel.turnSignal),
             mediaPopup = mediaPopup,
             incomingCall = callPopup,
             pdw = pdwState,
@@ -508,9 +506,8 @@ class Gen5WTelemetryAdapter(
         )
     }
 
-    private fun computeMediaPopup(nowMs: Long): MediaPopupState {
-        if (!lastMediaPopupState.visible) return MediaPopupState()
-        return lastMediaPopupState.copy(alpha = 1f)
+    private fun computeMediaPopup(): MediaPopupState {
+        return if (!lastMediaPopupState.visible) EMPTY_MEDIA_POPUP else lastMediaPopupState
     }
 
     private fun computeIncomingCallPopup(nowMs: Long): IncomingCallState {
@@ -526,6 +523,7 @@ class Gen5WTelemetryAdapter(
     }
 
     companion object {
+        private val EMPTY_MEDIA_POPUP = MediaPopupState()
         const val MEDIA_POPUP_DURATION_MS = 4000L
         const val CALL_POPUP_DURATION_MS = 3000L
         const val TRIP_SUMMARY_DURATION_MS = 5000L

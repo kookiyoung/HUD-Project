@@ -5,7 +5,6 @@ import android.content.Intent
 import android.os.Process
 import android.os.SystemClock
 import android.util.Log
-import java.io.BufferedInputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -205,8 +204,7 @@ class UsbAccessoryLink(
                 }
 
                 updateState(UsbLinkState.CONNECTED, "CDC-ACM 읽기 전용 ($TTY_DEVICE)")
-                val input = BufferedInputStream(proc.inputStream, 16 * 1024)
-                val reader = UsbFrameCodec.L2FrameReader(input)
+                val reader = UsbFrameCodec.L2FrameReader(proc.inputStream)
                 activeReader = reader
 
                 var windowStartMs = SystemClock.elapsedRealtime()
@@ -253,9 +251,6 @@ class UsbAccessoryLink(
                             mediaExecutor.execute { handleMediaJson(json) }
                         }
                     }
-                    rawBytesCount = reader.rawBytesRead
-                    syncMatchCount = reader.syncMatchCount
-                    crcErrorCount = reader.crcErrorCount
                 }
                 rawBytesCount = reader.rawBytesRead
                 syncMatchCount = reader.syncMatchCount

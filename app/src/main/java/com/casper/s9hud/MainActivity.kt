@@ -50,6 +50,7 @@ class MainActivity : Activity() {
     private lateinit var modeBtn: Button
 
     private val telemetryAdapter = Gen5WTelemetryAdapter(NoOpLocationInfoProvider)
+    private val adapterLock = Any()
     private val gadgetExecutor = Executors.newSingleThreadExecutor()
     @Volatile
     private var currentGadget: UsbAccessoryLink.GadgetIdentity =
@@ -61,6 +62,7 @@ class MainActivity : Activity() {
     private var statusTickCount = 0
 
     // Debug simulator state
+    @Volatile
     private var activeDemoScene: HudDemoScene = HudDemoScene.LIVE
     private var simBcwOverride = false
     private var simTurnOverride = TurnSignalState.OFF
@@ -78,11 +80,13 @@ class MainActivity : Activity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var lastStats: TelemetryStats? = null
+    @Volatile
     private var lastThermal: ThermalPowerState? = null
     private var usbState: UsbLinkState = UsbLinkState.DISCONNECTED
     private var usbDetail: String = "대기 중"
     private var unplugRemainingSec = 0
     private var powerReceiverRegistered = false
+    @Volatile
     private var currentNightBlend = 0f
     @Volatile
     private var filmAttachMode = false
@@ -111,12 +115,23 @@ class MainActivity : Activity() {
     private val statusRefreshRunnable = object : Runnable {
         override fun run() {
             statusTickCount++
-            if (statusTickCount % 5 == 0) {
+            val barOpen = controlBar.visibility == View.VISIBLE
+            val hasGadgetErr = currentGadget.isGoogleAoaFallback() || lastPureAcmAttemptFailed
+            if ((barOpen && statusTickCount % 5 == 0) || (hasGadgetErr && statusTickCount % 10 == 0)) {
                 refreshGadgetIdentityAsync()
             }
-            pushCurrentUiState(SystemClock.elapsedRealtime())
-            updateStatusText()
-            hudView.localEndpointHint = formatLocalEndpoint()
+            val nowMs = SystemClock.elapsedRealtime()
+            val lastT = hudView.getLastTelemetry()
+            val needUiPush = activeDemoScene != HudDemoScene.LIVE ||
+                lastT == null ||
+                (nowMs - lastT.receivedAtMs) > 1000L ||
+                GearState.parse(lastT.gear) == GearState.P
+            if (needUiPush) {
+                pushCurrentUiState(nowMs)
+            }
+            if (barOpen) {
+                updateStatusText()
+            }
             mainHandler.postDelayed(this, 1000L)
         }
     }
@@ -161,8 +176,6 @@ class MainActivity : Activity() {
             mirrorEnabled = prefs.mirrorEnabled
             mirrorVertical = prefs.mirrorVertical
             cameraViewMode = prefs.cameraViewMode
-            artDimMode = prefs.artDimMode
-            theme = HudTheme.fromId(prefs.themeId)
             localEndpointHint = formatLocalEndpoint()
             setOnClickListener {
                 if (unplugRemainingSec > 0 || blankedForSleep) {
@@ -422,18 +435,17 @@ class MainActivity : Activity() {
                         mainHandler.post { applyRemoteHudConfig(remoteCfg) }
                     }
                     if (activeDemoScene == HudDemoScene.LIVE) {
-                        mainHandler.post {
-                            pushCurrentUiState(SystemClock.elapsedRealtime())
-                        }
+                        pushLiveUiStateDirect(data, hudView.getLastMedia(), SystemClock.elapsedRealtime())
                     }
                 },
                 onMedia = { media ->
                     hudView.updateMedia(media)
-                    telemetryAdapter.onMediaUpdated(media, SystemClock.elapsedRealtime())
+                    val nowMs = SystemClock.elapsedRealtime()
+                    synchronized(adapterLock) {
+                        telemetryAdapter.onMediaUpdated(media, nowMs)
+                    }
                     if (activeDemoScene == HudDemoScene.LIVE) {
-                        mainHandler.post {
-                            pushCurrentUiState(SystemClock.elapsedRealtime())
-                        }
+                        pushLiveUiStateDirect(hudView.getLastTelemetry(), media, nowMs)
                     }
                 },
                 onCameraFrame = { camFrame ->
@@ -532,25 +544,36 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(popupTickRunnable, 80L)
     }
 
-    private fun pushCurrentUiState(nowMs: Long) {
+    private fun pushLiveUiStateDirect(telemetry: TelemetryData?, media: MediaData?, nowMs: Long) {
         if (!this::hudView.isInitialized) return
-        val shift = hudView.getCurrentPixelShift()
-        val state = if (activeDemoScene == HudDemoScene.LIVE) {
+        val state = synchronized(adapterLock) {
             telemetryAdapter.adapt(
-                telemetry = hudView.getLastTelemetry(),
-                media = hudView.getLastMedia(),
+                telemetry = telemetry,
+                media = media,
                 thermal = lastThermal,
                 nowMs = nowMs,
                 nightBlend = currentNightBlend,
                 mirrorHorizontal = prefs.mirrorEnabled,
                 mirrorVertical = prefs.mirrorVertical,
-                pixelShiftX = shift.first,
-                pixelShiftY = shift.second,
+                pixelShiftX = hudView.getPixelShiftX(),
+                pixelShiftY = hudView.getPixelShiftY(),
                 nightBrightnessRatio = prefs.nightBrightness,
                 filmAttachMode = filmAttachMode,
                 tbtTtcSec = prefs.tbtTtcSec
             )
-        } else {
+        }
+        hudView.updateUiState(state)
+    }
+
+    private fun pushCurrentUiState(nowMs: Long) {
+        if (!this::hudView.isInitialized) return
+        if (activeDemoScene == HudDemoScene.LIVE) {
+            pushLiveUiStateDirect(hudView.getLastTelemetry(), hudView.getLastMedia(), nowMs)
+            return
+        }
+        val shiftX = hudView.getPixelShiftX()
+        val shiftY = hudView.getPixelShiftY()
+        val state = run {
             var mediaAlpha = 1f
             if (simMediaOverride && simMediaUntilMs > 0L) {
                 val rem = simMediaUntilMs - nowMs
@@ -588,8 +611,8 @@ class MainActivity : Activity() {
                 baseNightBlend = currentNightBlend,
                 mirrorHorizontal = prefs.mirrorEnabled,
                 mirrorVertical = prefs.mirrorVertical,
-                pixelShiftX = shift.first,
-                pixelShiftY = shift.second,
+                pixelShiftX = shiftX,
+                pixelShiftY = shiftY,
                 bcwOverride = simBcwOverride,
                 turnSignalOverride = simTurnOverride,
                 overspeedOverride = simOverspeedOverride,
@@ -954,6 +977,7 @@ class MainActivity : Activity() {
             controlBar.visibility = View.GONE
             hudView.controlsOverlayOpen = false
         } else {
+            refreshGadgetIdentityAsync()
             updateButtonLabels()
             updateStatusText()
             controlBar.visibility = View.VISIBLE

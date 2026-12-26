@@ -10,6 +10,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.View
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -33,10 +34,12 @@ class HudView(context: Context) : View(context) {
 
     private val handler = Handler(Looper.getMainLooper())
     private var pixelShiftIndex = 0
+    @Volatile
     private var pixelShiftX = 0f
+    @Volatile
     private var pixelShiftY = 0f
     private var blinkOn = true
-    private var blinkScheduled = false
+    private val blinkScheduled = AtomicBoolean(false)
 
     // --- Pre-allocated Paints for Camera Benchmark / Sleep / Countdown ---
     private val rectA = RectF()
@@ -80,13 +83,14 @@ class HudView(context: Context) : View(context) {
 
     private val blinkRunnable = object : Runnable {
         override fun run() {
-            blinkScheduled = false
+            blinkScheduled.set(false)
             val st = uiStateRef.get()
             if (st.bcw.anyActive || st.turnSignal != TurnSignalState.OFF) {
                 blinkOn = !blinkOn
                 postInvalidateOnAnimation()
-                blinkScheduled = true
-                handler.postDelayed(this, BLINK_INTERVAL_MS)
+                if (blinkScheduled.compareAndSet(false, true)) {
+                    handler.postDelayed(this, BLINK_INTERVAL_MS)
+                }
             } else {
                 blinkOn = true
             }
@@ -96,29 +100,19 @@ class HudView(context: Context) : View(context) {
     @Volatile
     var mirrorEnabled: Boolean = true
         set(value) {
-            field = value
-            postInvalidateOnAnimation()
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
         }
 
     @Volatile
     var mirrorVertical: Boolean = false
         set(value) {
-            field = value
-            postInvalidateOnAnimation()
-        }
-
-    @Volatile
-    var artDimMode: Int = HudPrefs.ART_MODE_DIM_DESAT
-        set(value) {
-            field = value
-            postInvalidateOnAnimation()
-        }
-
-    @Volatile
-    var theme: HudTheme = HudTheme.LUXURY
-        set(value) {
-            field = value
-            postInvalidateOnAnimation()
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
         }
 
     @Volatile
@@ -142,25 +136,34 @@ class HudView(context: Context) : View(context) {
     @Volatile
     var unplugCountdownSec: Int = 0
         set(value) {
-            field = value
-            postInvalidateOnAnimation()
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
         }
 
     @Volatile
     var blankedForSleep: Boolean = false
         set(value) {
-            field = value
-            postInvalidateOnAnimation()
+            if (field != value) {
+                field = value
+                postInvalidateOnAnimation()
+            }
         }
 
     @Volatile
     var localEndpointHint: String = "USB CDC-ACM 연결 대기 중"
         set(value) {
-            field = value
-            postInvalidateOnAnimation()
+            if (field != value) {
+                field = value
+                if (cameraViewMode) {
+                    postInvalidateOnAnimation()
+                }
+            }
         }
 
-    fun getCurrentPixelShift(): Pair<Float, Float> = pixelShiftX to pixelShiftY
+    fun getPixelShiftX(): Float = pixelShiftX
+    fun getPixelShiftY(): Float = pixelShiftY
 
     fun updateUiState(state: HudUiState) {
         uiStateRef.set(state)
@@ -173,17 +176,17 @@ class HudView(context: Context) : View(context) {
     fun updateTelemetry(data: TelemetryData, stats: TelemetryStats) {
         telemetryRef.set(data)
         statsRef.set(stats)
-        postInvalidateOnAnimation()
+        if (cameraViewMode) {
+            postInvalidateOnAnimation()
+        }
     }
 
     fun updateMedia(media: MediaData) {
         mediaRef.set(media)
-        postInvalidateOnAnimation()
     }
 
     fun updateThermal(state: ThermalPowerState) {
         thermalRef.set(state)
-        postInvalidateOnAnimation()
     }
 
     fun updateCameraFrame(frame: CameraFrameData?) {
@@ -206,14 +209,13 @@ class HudView(context: Context) : View(context) {
     override fun onDetachedFromWindow() {
         handler.removeCallbacks(pixelShiftRunnable)
         handler.removeCallbacks(blinkRunnable)
-        blinkScheduled = false
+        blinkScheduled.set(false)
         super.onDetachedFromWindow()
     }
 
     private fun ensureBlinkRunning() {
-        if (!blinkScheduled) {
+        if (blinkScheduled.compareAndSet(false, true)) {
             blinkOn = true
-            blinkScheduled = true
             handler.postDelayed(blinkRunnable, BLINK_INTERVAL_MS)
         }
     }

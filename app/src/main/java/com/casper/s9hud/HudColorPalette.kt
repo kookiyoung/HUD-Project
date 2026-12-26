@@ -74,6 +74,11 @@ object HudColorPalette {
     // Default Night palette = BMW warm orange scaled to 70% (hardware screenBrightness stays 100%)
     val NIGHT = scaledTokens(NIGHT_BMW_ORANGE_BASE, DEFAULT_NIGHT_RATIO)
 
+    @Volatile
+    private var cachedRatio: Float = -1f
+    @Volatile
+    private var cachedCustomNight: HudPaletteTokens? = null
+
     fun scaledTokens(base: HudPaletteTokens, ratio: Float): HudPaletteTokens {
         val f = ratio.coerceIn(0.30f, 0.90f)
         return HudPaletteTokens(
@@ -109,7 +114,15 @@ object HudColorPalette {
         val night = if (kotlin.math.abs(nightValueRatio - DEFAULT_NIGHT_RATIO) < 0.005f) {
             NIGHT
         } else {
-            scaledTokens(NIGHT_BMW_ORANGE_BASE, nightValueRatio)
+            val cached = cachedCustomNight
+            if (cached != null && kotlin.math.abs(nightValueRatio - cachedRatio) < 0.005f) {
+                cached
+            } else {
+                scaledTokens(NIGHT_BMW_ORANGE_BASE, nightValueRatio).also {
+                    cachedRatio = nightValueRatio
+                    cachedCustomNight = it
+                }
+            }
         }
         out.background = 0xFF000000.toInt()
         out.primary = lerpColor(DAY.primary, night.primary, t)

@@ -7,86 +7,182 @@ class HudPrefs(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 
+    @Volatile
+    private var _mirrorEnabled: Boolean
+
+    @Volatile
+    private var _mirrorVertical: Boolean
+
+    @Volatile
+    private var _dayNightMode: Int
+
+    @Volatile
+    private var _nightBrightness: Float
+
+    @Volatile
+    private var _tbtTtcSec: Int
+
+    @Volatile
+    private var _dayHbmMode: Boolean
+
+    @Volatile
+    private var _tunnelFastNight: Boolean
+
+    @Volatile
+    private var _autoBrightnessEnabled: Boolean
+
+    @Volatile
+    private var _themeId: Int
+
+    @Volatile
+    private var _cameraViewMode: Boolean
+
+    @Volatile
+    private var _autoSleepOnUnplug: Boolean
+
+    @Volatile
+    private var _unplugSleepDelaySec: Int
+
+    @Volatile
+    private var _lastRemoteCfgVer: Int
+
+    init {
+        _mirrorEnabled = prefs.getBoolean(KEY_MIRROR, true) // Windshield reflection default ON
+        _mirrorVertical = prefs.getBoolean(KEY_MIRROR_VERTICAL, false)
+        _dayNightMode = prefs.getInt(KEY_DAY_NIGHT_MODE, DAY_NIGHT_AUTO).coerceIn(0, 2)
+        if (!prefs.getBoolean(KEY_NIGHT_ORANGE_V2, false)) {
+            _nightBrightness = HudColorPalette.DEFAULT_NIGHT_RATIO
+            prefs.edit()
+                .putFloat(KEY_NIGHT_BRIGHTNESS, HudColorPalette.DEFAULT_NIGHT_RATIO)
+                .putBoolean(KEY_NIGHT_ORANGE_V2, true)
+                .apply()
+        } else {
+            val v = prefs.getFloat(KEY_NIGHT_BRIGHTNESS, HudColorPalette.DEFAULT_NIGHT_RATIO)
+            _nightBrightness = if (v < 0.30f) HudColorPalette.DEFAULT_NIGHT_RATIO else v.coerceIn(0.30f, 0.90f)
+        }
+        _tbtTtcSec = if (prefs.getInt(KEY_TBT_TTC_SEC, 30) >= 45) 60 else 30
+        _dayHbmMode = prefs.getBoolean(KEY_DAY_HBM_MODE, false)
+        _tunnelFastNight = prefs.getBoolean(KEY_TUNNEL_FAST_NIGHT, true)
+        _autoBrightnessEnabled = prefs.getBoolean(KEY_AUTO_BRIGHTNESS, true)
+        _themeId = prefs.getInt(KEY_THEME_ID, 0).coerceIn(0, 3)
+        _cameraViewMode = prefs.getBoolean(KEY_CAMERA_VIEW_MODE, false)
+        _autoSleepOnUnplug = prefs.getBoolean(KEY_AUTO_SLEEP, true)
+        _unplugSleepDelaySec = prefs.getInt(KEY_UNPLUG_DELAY_SEC, 15).coerceIn(5, 120)
+        _lastRemoteCfgVer = prefs.getInt(KEY_LAST_REMOTE_CFG_VER, 0).coerceAtLeast(0)
+    }
+
     var mirrorEnabled: Boolean
-        get() = prefs.getBoolean(KEY_MIRROR, true) // Windshield reflection default ON
-        set(value) = prefs.edit().putBoolean(KEY_MIRROR, value).apply()
+        get() = _mirrorEnabled
+        set(value) {
+            if (_mirrorEnabled == value) return
+            _mirrorEnabled = value
+            prefs.edit().putBoolean(KEY_MIRROR, value).apply()
+        }
 
     var mirrorVertical: Boolean
-        get() = prefs.getBoolean(KEY_MIRROR_VERTICAL, false)
-        set(value) = prefs.edit().putBoolean(KEY_MIRROR_VERTICAL, value).apply()
+        get() = _mirrorVertical
+        set(value) {
+            if (_mirrorVertical == value) return
+            _mirrorVertical = value
+            prefs.edit().putBoolean(KEY_MIRROR_VERTICAL, value).apply()
+        }
 
     var dayNightMode: Int
-        get() = prefs.getInt(KEY_DAY_NIGHT_MODE, DAY_NIGHT_AUTO).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_DAY_NIGHT_MODE, value.coerceIn(0, 2)).apply()
+        get() = _dayNightMode
+        set(value) {
+            val v = value.coerceIn(0, 2)
+            if (_dayNightMode == v) return
+            _dayNightMode = v
+            prefs.edit().putInt(KEY_DAY_NIGHT_MODE, v).apply()
+        }
 
     var nightBrightness: Float
-        get() {
-            if (!prefs.getBoolean(KEY_NIGHT_ORANGE_V2, false)) {
-                prefs.edit()
-                    .putFloat(KEY_NIGHT_BRIGHTNESS, HudColorPalette.DEFAULT_NIGHT_RATIO)
-                    .putBoolean(KEY_NIGHT_ORANGE_V2, true)
-                    .apply()
-                return HudColorPalette.DEFAULT_NIGHT_RATIO
-            }
-            val v = prefs.getFloat(KEY_NIGHT_BRIGHTNESS, HudColorPalette.DEFAULT_NIGHT_RATIO)
-            return if (v < 0.30f) HudColorPalette.DEFAULT_NIGHT_RATIO else v.coerceIn(0.30f, 0.90f)
+        get() = _nightBrightness
+        set(value) {
+            val v = value.coerceIn(0.30f, 0.90f)
+            if (_nightBrightness == v) return
+            _nightBrightness = v
+            prefs.edit()
+                .putFloat(KEY_NIGHT_BRIGHTNESS, v)
+                .putBoolean(KEY_NIGHT_ORANGE_V2, true)
+                .apply()
         }
-        set(value) = prefs.edit()
-            .putFloat(KEY_NIGHT_BRIGHTNESS, value.coerceIn(0.30f, 0.90f))
-            .putBoolean(KEY_NIGHT_ORANGE_V2, true)
-            .apply()
 
     var tbtTtcSec: Int
-        get() = if (prefs.getInt(KEY_TBT_TTC_SEC, 30) >= 45) 60 else 30
-        set(value) = prefs.edit().putInt(KEY_TBT_TTC_SEC, if (value >= 45) 60 else 30).apply()
+        get() = _tbtTtcSec
+        set(value) {
+            val v = if (value >= 45) 60 else 30
+            if (_tbtTtcSec == v) return
+            _tbtTtcSec = v
+            prefs.edit().putInt(KEY_TBT_TTC_SEC, v).apply()
+        }
 
     var dayHbmMode: Boolean
-        get() = prefs.getBoolean(KEY_DAY_HBM_MODE, false)
-        set(value) = prefs.edit().putBoolean(KEY_DAY_HBM_MODE, value).apply()
+        get() = _dayHbmMode
+        set(value) {
+            if (_dayHbmMode == value) return
+            _dayHbmMode = value
+            prefs.edit().putBoolean(KEY_DAY_HBM_MODE, value).apply()
+        }
 
     var tunnelFastNight: Boolean
-        get() = prefs.getBoolean(KEY_TUNNEL_FAST_NIGHT, true)
-        set(value) = prefs.edit().putBoolean(KEY_TUNNEL_FAST_NIGHT, value).apply()
-
-    var brightness: Float
-        get() = prefs.getFloat(KEY_BRIGHTNESS, 0.80f).coerceIn(0.10f, 1.0f)
-        set(value) = prefs.edit().putFloat(KEY_BRIGHTNESS, value.coerceIn(0.10f, 1.0f)).apply()
+        get() = _tunnelFastNight
+        set(value) {
+            if (_tunnelFastNight == value) return
+            _tunnelFastNight = value
+            prefs.edit().putBoolean(KEY_TUNNEL_FAST_NIGHT, value).apply()
+        }
 
     var autoBrightnessEnabled: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_BRIGHTNESS, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_BRIGHTNESS, value).apply()
-
-    var artDimMode: Int
-        get() = prefs.getInt(KEY_ART_DIM_MODE, ART_MODE_DIM_DESAT).coerceIn(0, 2)
-        set(value) = prefs.edit().putInt(KEY_ART_DIM_MODE, value.coerceIn(0, 2)).apply()
+        get() = _autoBrightnessEnabled
+        set(value) {
+            if (_autoBrightnessEnabled == value) return
+            _autoBrightnessEnabled = value
+            prefs.edit().putBoolean(KEY_AUTO_BRIGHTNESS, value).apply()
+        }
 
     var themeId: Int
-        get() = prefs.getInt(KEY_THEME_ID, 0).coerceIn(0, 3)
-        set(value) = prefs.edit().putInt(KEY_THEME_ID, value.coerceIn(0, 3)).apply()
+        get() = _themeId
+        set(value) {
+            val v = value.coerceIn(0, 3)
+            if (_themeId == v) return
+            _themeId = v
+            prefs.edit().putInt(KEY_THEME_ID, v).apply()
+        }
 
     var cameraViewMode: Boolean
-        get() = prefs.getBoolean(KEY_CAMERA_VIEW_MODE, false)
-        set(value) = prefs.edit().putBoolean(KEY_CAMERA_VIEW_MODE, value).apply()
+        get() = _cameraViewMode
+        set(value) {
+            if (_cameraViewMode == value) return
+            _cameraViewMode = value
+            prefs.edit().putBoolean(KEY_CAMERA_VIEW_MODE, value).apply()
+        }
 
     var autoSleepOnUnplug: Boolean
-        get() = prefs.getBoolean(KEY_AUTO_SLEEP, true)
-        set(value) = prefs.edit().putBoolean(KEY_AUTO_SLEEP, value).apply()
+        get() = _autoSleepOnUnplug
+        set(value) {
+            if (_autoSleepOnUnplug == value) return
+            _autoSleepOnUnplug = value
+            prefs.edit().putBoolean(KEY_AUTO_SLEEP, value).apply()
+        }
 
     var unplugSleepDelaySec: Int
-        get() = prefs.getInt(KEY_UNPLUG_DELAY_SEC, 15).coerceIn(5, 120)
-        set(value) = prefs.edit().putInt(KEY_UNPLUG_DELAY_SEC, value.coerceIn(5, 120)).apply()
-
-    var udpPort: Int
-        get() = prefs.getInt(KEY_UDP_PORT, DEFAULT_UDP_PORT)
-        set(value) = prefs.edit().putInt(KEY_UDP_PORT, value).apply()
-
-    var tcpPort: Int
-        get() = prefs.getInt(KEY_TCP_PORT, DEFAULT_TCP_PORT)
-        set(value) = prefs.edit().putInt(KEY_TCP_PORT, value).apply()
+        get() = _unplugSleepDelaySec
+        set(value) {
+            val v = value.coerceIn(5, 120)
+            if (_unplugSleepDelaySec == v) return
+            _unplugSleepDelaySec = v
+            prefs.edit().putInt(KEY_UNPLUG_DELAY_SEC, v).apply()
+        }
 
     var lastRemoteCfgVer: Int
-        get() = prefs.getInt(KEY_LAST_REMOTE_CFG_VER, 0).coerceAtLeast(0)
-        set(value) = prefs.edit().putInt(KEY_LAST_REMOTE_CFG_VER, value.coerceAtLeast(0)).apply()
+        get() = _lastRemoteCfgVer
+        set(value) {
+            val v = value.coerceAtLeast(0)
+            if (_lastRemoteCfgVer == v) return
+            _lastRemoteCfgVer = v
+            prefs.edit().putInt(KEY_LAST_REMOTE_CFG_VER, v).apply()
+        }
 
     companion object {
         const val PREFS_NAME = "casper_s9_hud_prefs"
@@ -98,26 +194,15 @@ class HudPrefs(context: Context) {
         const val KEY_TBT_TTC_SEC = "tbt_ttc_sec"
         const val KEY_DAY_HBM_MODE = "day_hbm_mode"
         const val KEY_TUNNEL_FAST_NIGHT = "tunnel_fast_night"
-        const val KEY_BRIGHTNESS = "brightness"
         const val KEY_AUTO_BRIGHTNESS = "auto_brightness_enabled"
-        const val KEY_ART_DIM_MODE = "art_dim_mode"
         const val KEY_THEME_ID = "theme_id"
         const val KEY_CAMERA_VIEW_MODE = "camera_view_mode"
         const val KEY_AUTO_SLEEP = "auto_sleep_on_unplug"
         const val KEY_UNPLUG_DELAY_SEC = "unplug_sleep_delay_sec"
-        const val KEY_UDP_PORT = "udp_port"
-        const val KEY_TCP_PORT = "tcp_port"
         const val KEY_LAST_REMOTE_CFG_VER = "last_remote_cfg_ver"
 
         const val DAY_NIGHT_AUTO = 0
         const val DAY_NIGHT_FORCE_DAY = 1
         const val DAY_NIGHT_FORCE_NIGHT = 2
-
-        const val ART_MODE_DIM_DESAT = 0
-        const val ART_MODE_FULL = 1
-        const val ART_MODE_HIDDEN = 2
-
-        const val DEFAULT_UDP_PORT = 50500
-        const val DEFAULT_TCP_PORT = 50501
     }
 }
